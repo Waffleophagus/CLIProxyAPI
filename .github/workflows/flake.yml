@@ -1,0 +1,96 @@
+# Nix flake CI for this fork.
+#
+# What it does:
+#   1. On any push to main that touches dependency inputs (go.mod/go.sum,
+#      pnpm lock, nix/), rebuild the flake. If vendorHash / pnpmHash went
+#      stale, the workflow extracts the "got:" hash from the Nix error,
+#      patches nix/package.nix, rebuilds, and pushes the fix — so the flake
+#      stays importable without manual hash churn.
+#   2. Weekly (Monday 06:00 UTC): bump the nixpkgs input to the latest
+#      nixos-26.05 commit, rebuild, fix hashes if needed, and push
+#      flake.lock + package.nix.
+#
+# Requires no secrets: uses the default GITHUB_TOKEN with contents:write.
+# (Pushes made with GITHUB_TOKEN do not re-trigger workflows, so no loops.)
+name: nix-flake
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "flake.nix"
+      - "flake.lock"
+      - "nix/**"
+      - "go.mod"
+      - "go.sum"
+      - "web/pnpm-lock.yaml"
+      - ".github/workflows/flake.yml"
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nix-flake
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # full history so `self.rev` resolves to a real commit
+          fetch-depth: 0
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          nix_path: nixpkgs=channel:nixos-26.05
+          extra_nix_config: |
+            access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build (auto-fix vendorHash/pnpmHash if stale)
+        id: build
+        run: |
+          set -uo pipefail
+
+          fix_hash() {
+            # $1 = flake attr to build, $2 = hash variable name in nix/package.nix
+            local attr="$1" field="$2" log got i
+            for i in 1 2 3; do
+              log=$(mktemp)
+              if nix build ".#$attr" --no-link --print-out-paths > /dev/null 2> "$log"; then
+                echo "::notice::$attr builds clean"
+                return 0
+              fi
+              got=$(grep -oE 'got:[[:space:]]+sha256-[A-Za-z0-9+/=]+' "$log" | tail -1 | grep -oE 'sha256-[A-Za-z0-9+/=]+' || true)
+              if [ -z "$got" ]; then
+                echo "::error::build failed without a recoverable hash mismatch:"
+                cat "$log"
+                return 1
+              fi
+              echo "::notice::$field went stale; setting to $got (attempt $i)"
+              sed -i "s|$field = \"sha256-[^\"]*\"|$field = \"${got//&/\\&}\"|" nix/package.nix
+            done
+            echo "::error::$attr still failing after 3 hash fixes"
+            return 1
+          }
+
+          # Order matters: the plain package fixes vendorHash; the UI variant
+          # then only has its own pnpm hash left to correct.
+          fix_hash cliproxyapi vendorHash
+          fix_hash cliproxyapi-with-ui pnpmHash
+
+      - name: Commit updated hashes / lockfile
+        run: |
+          if git diff --quiet nix/package.nix flake.lock; then
+            echo "Nothing to update."
+            exit 0
+          fi
+          git config user.name "nix-flake-bot"
+          git config user.email "actions@github.com"
+          git add nix/package.nix flake.lock
+          git commit -m "nix: refresh hashes / flake.lock [skip nix-flake]"
+          git push
