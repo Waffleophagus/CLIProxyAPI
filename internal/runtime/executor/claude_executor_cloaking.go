@@ -438,7 +438,7 @@ func checkSystemInstructionsWithSigningModeAt(
 	if len(forwardedSystemBlocks) == 0 {
 		return injectClaudeCodeCurrentDateInternal(payload, currentDate, isExplicit)
 	}
-	if claudeHistoryHasAdvisorCallOrResult(payload) {
+	if claudeBodyHasAdvisorTool(payload) || claudeHistoryHasAdvisorCallOrResult(payload) {
 		for _, block := range forwardedSystemBlocks {
 			systemBlocks = append(systemBlocks, buildForwardedSystemBlock(block.Text, block, isExplicit))
 		}
@@ -486,11 +486,10 @@ func relocateClaudeSystemPromptForCountTokensWithPolicy(payload []byte, strictMo
 		updated, _ := sjson.DeleteBytes(payload, "system")
 		return updated
 	}
-	if claudeHistoryHasAdvisorCallOrResult(payload) {
-		// When an advisor call or result is present, the Messages path preserves
-		// caller system blocks in top-level system to prevent shifting message
-		// positions. Keep them in top-level system here as well so token counting
-		// remains aligned with the Messages path without splicing messages[].
+	if claudeBodyHasAdvisorTool(payload) || claudeHistoryHasAdvisorCallOrResult(payload) {
+		// When an advisor tool is declared or present in history, the Messages path
+		// preserves caller system blocks in top-level system. Keep the same layout
+		// here so token counting matches without changing message positions.
 		blocks := make([]string, 0, len(forwardedSystemBlocks))
 		for _, block := range forwardedSystemBlocks {
 			blocks = append(blocks, buildForwardedSystemBlock(block.Text, block, isExplicit))
