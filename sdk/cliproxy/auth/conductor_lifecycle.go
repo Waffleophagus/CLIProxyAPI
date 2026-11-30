@@ -37,7 +37,7 @@ func (m *Manager) RegisterExecutor(executor ProviderExecutor) {
 	if executor == nil {
 		return
 	}
-	provider := strings.TrimSpace(executor.Identifier())
+	provider := strings.ToLower(strings.TrimSpace(executor.Identifier()))
 	if provider == "" {
 		return
 	}
