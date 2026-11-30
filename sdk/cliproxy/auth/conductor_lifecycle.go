@@ -416,6 +416,9 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 			auth.Quota.ObservedAt = observation.ObservedAt
 			auth.Quota.Signals = observation.Signals
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
+			if reconcileOrphanedAuthUnavailable(auth, now) {
+				cooldownStateChanged = true
+			}
 		}
 		if credChanged || mode == updateModeRefresh {
 			applyPreservedRejectedTokens(existing, auth, mode == updateModeRefresh)
@@ -461,6 +464,10 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 				auth.Status = existing.Status
 			}
 		}
+	} else if (existing.Disabled || existing.Status == StatusDisabled) && !auth.Disabled && auth.Status != StatusDisabled {
+		if reconcileReenabledAuthState(auth, existing, now) {
+			cooldownStateChanged = true
+		}
 	}
 	auth.UpdatedAt = now
 	cooldownStateChanged = m.migrateAuthAliasModelStatesLocked(auth, nil, now, false) || cooldownStateChanged
@@ -498,6 +505,15 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 		auth.RejectedAccessToken = probe.RejectedAccessToken
 		auth.RejectedSIWCAccessToken = probe.RejectedSIWCAccessToken
 	}
+	if (existingBeforeSave.Disabled || existingBeforeSave.Status == StatusDisabled) && !auth.Disabled && auth.Status != StatusDisabled {
+		if reconcileReenabledAuthState(auth, existing, now) {
+			cooldownStateChanged = true
+		}
+	} else if isFileSnapshot && !auth.Disabled && auth.Status != StatusDisabled {
+		if reconcileOrphanedAuthUnavailable(auth, now) {
+			cooldownStateChanged = true
+		}
+	}
 	if existing.Generation >= auth.Generation {
 		auth.Generation = existing.Generation + 1
 	}
@@ -513,6 +529,121 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 	m.mu.Unlock()
 	_ = schedulerSnapshot
 	return auth.Clone(), true, cooldownStateChanged, nil
+}
+
+// reconcileReenabledAuthState reconciles availability and status when a
+// credential transitions from disabled back to enabled. It clears disabled-era
+// unavailability and disabled model states while keeping unresolved
+// rejected-token or unauthorized failures explicitly marked as StatusError.
+func reconcileReenabledAuthState(auth, existing *Auth, now time.Time) bool {
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
+		return false
+	}
+	changed := false
+	for _, state := range auth.ModelStates {
+		if state == nil || state.Status != StatusDisabled {
+			continue
+		}
+		resetModelState(state, now)
+		changed = true
+	}
+	if hasRejectedActiveAccessToken(auth) || hasUnauthorizedAuthFailure(auth) {
+		auth.Unavailable = true
+		auth.Status = StatusError
+		if auth.StatusMessage == "" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(auth.StatusMessage)), "disabled") {
+			if existing != nil && existing.StatusMessage != "" && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(existing.StatusMessage)), "disabled") {
+				auth.StatusMessage = existing.StatusMessage
+			} else {
+				auth.StatusMessage = "unauthorized (refresh token invalid)"
+			}
+		}
+		if auth.LastError == nil && existing != nil && existing.LastError != nil {
+			auth.LastError = cloneError(existing.LastError)
+		}
+		return true
+	}
+	prevUnavailable := auth.Unavailable
+	if len(auth.ModelStates) > 0 {
+		updateAggregatedAvailability(auth, now)
+	} else if auth.Unavailable &&
+		!auth.NextRetryAfter.After(now) &&
+		!(auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now)) {
+		auth.Unavailable = false
+		auth.NextRetryAfter = time.Time{}
+		applyCooldownFields(&auth.Quota, QuotaState{})
+	}
+	if auth.Unavailable != prevUnavailable {
+		changed = true
+	}
+	if !auth.Unavailable && !hasModelError(auth, now) {
+		auth.Status = StatusActive
+		auth.StatusMessage = ""
+		auth.LastError = nil
+	}
+	return changed
+}
+
+func hasRejectedActiveAccessToken(auth *Auth) bool {
+	if auth == nil {
+		return false
+	}
+	if IsCodexUseSIWC(auth) {
+		token := authSIWCTokenField(auth, "access_token")
+		return (auth.RejectedSIWCAccessToken != "" && token == auth.RejectedSIWCAccessToken) ||
+			(auth.RejectedAccessToken != "" && token == auth.RejectedAccessToken)
+	}
+	token := authOuterAccessToken(auth)
+	return auth.RejectedAccessToken != "" && token == auth.RejectedAccessToken
+}
+
+// IsOrphanedAuthUnavailable reports whether auth carries an unexplained
+// auth-level Unavailable=true flag with StatusActive, empty error details,
+// no quota exhaustion, no retry/cooldown deadline, no model errors, and no
+// unresolved token-rejection block.
+func IsOrphanedAuthUnavailable(auth *Auth, now time.Time) bool {
+	return isOrphanedAuthUnavailable(auth, now)
+}
+
+func isOrphanedAuthUnavailable(auth *Auth, now time.Time) bool {
+	if auth == nil || !auth.Unavailable || auth.Disabled || auth.Status == StatusDisabled {
+		return false
+	}
+	if auth.Status != StatusActive {
+		return false
+	}
+	if strings.TrimSpace(auth.StatusMessage) != "" || auth.LastError != nil {
+		return false
+	}
+	if auth.Quota.Exceeded || !auth.Quota.NextRecoverAt.IsZero() || !auth.NextRetryAfter.IsZero() {
+		return false
+	}
+	if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && !exp.After(now) {
+		return false
+	}
+	if hasUnauthorizedAuthFailure(auth) || hasRejectedActiveAccessToken(auth) {
+		return false
+	}
+	if hasModelError(auth, now) {
+		return false
+	}
+	return true
+}
+
+// reconcileOrphanedAuthUnavailable clears a stale auth.Unavailable flag carried
+// across file-snapshot reloads when an enabled credential has StatusActive, no
+// active cooldown deadline, no model errors, and no unresolved auth/token block.
+func reconcileOrphanedAuthUnavailable(auth *Auth, now time.Time) bool {
+	if !isOrphanedAuthUnavailable(auth, now) {
+		return false
+	}
+	if len(auth.ModelStates) > 0 {
+		updateAggregatedAvailability(auth, now)
+		return !auth.Unavailable
+	}
+	auth.Unavailable = false
+	auth.NextRetryAfter = time.Time{}
+	applyCooldownFields(&auth.Quota, QuotaState{})
+	return true
 }
 
 // Remove deletes an auth from runtime state without persisting.
