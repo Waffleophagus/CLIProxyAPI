@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -501,12 +502,24 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		helps.InitializeApplyPatchStream(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, &param)
 		var streamUsage helps.StreamUsageBuffer
 		var seenDone bool
+		var terminalDelivered bool
 		var sawFinishReason bool
 		var streamFailed bool
 		var streamAborted bool
 		var upstreamEvent string
 		var frameData [][]byte
-		defer streamUsage.Publish(ctx, reporter)
+		defer func() {
+			if errCtx := ctx.Err(); (streamAborted || errCtx != nil) && !seenDone && !terminalDelivered && !streamFailed {
+				if errCtx == nil {
+					errCtx = context.Canceled
+				}
+				if !streamUsage.PublishFailure(ctx, reporter, errCtx) {
+					reporter.PublishFailure(ctx, errCtx)
+				}
+				return
+			}
+			streamUsage.Publish(ctx, reporter)
+		}()
 
 		publishStreamError := func(streamErr statusErr, containsPayload bool) {
 			loggedErr := streamErr
@@ -571,6 +584,9 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			for i := range chunks {
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}:
+					if openAICompatChunkIsTerminal(responseFormat, chunks[i]) {
+						terminalDelivered = true
+					}
 				case <-ctx.Done():
 					streamAborted = true
 					return true
@@ -582,6 +598,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			}
 			if isDone {
 				seenDone = true
+				terminalDelivered = true
 				return true
 			}
 			return false
@@ -642,13 +659,19 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			return
 		}
 		if errScan != nil && !seenDone {
+			if terminalDelivered && openAICompatIsContextCancelErr(ctx, errScan) {
+				return
+			}
 			helps.RecordAPIResponseError(ctx, e.cfg, errScan)
 			reporter.PublishFailure(ctx, errScan)
 			select {
 			case out <- cliproxyexecutor.StreamChunk{Err: errScan}:
 			case <-ctx.Done():
 			}
-		} else if !seenDone {
+		} else if !seenDone && !terminalDelivered {
+			if ctx.Err() != nil {
+				return
+			}
 			// Without a translator-confirmed terminal state, a clean Responses or Claude EOF
 			// without [DONE] remains a failed stream instead of completing it.
 			if responseFormat == sdktranslator.FormatOpenAIResponse || (responseFormat == sdktranslator.FormatClaude && !sawFinishReason) {
@@ -673,6 +696,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}:
 				case <-ctx.Done():
+					streamAborted = true
 					return
 				}
 			}
@@ -776,10 +800,19 @@ func (e *OpenAICompatExecutor) executeImagesStream(ctx context.Context, auth *cl
 	go func() {
 		defer close(out)
 		observer := helps.NewStreamResponseModelObserver(reporter)
+		requestedImages := openAICompatRequestedImageCount(payload, contentType)
+		var streamCompleted bool
+		var streamFailed bool
+		var completedImages int64
+		var markerTail []byte
 		defer func() {
 			observer.Finish()
 			if errClose := httpResp.Body.Close(); errClose != nil {
 				log.Errorf("openai compat executor: close response body error: %v", errClose)
+			}
+			if errCtx := ctx.Err(); errCtx != nil && !streamCompleted && !streamFailed {
+				reporter.PublishFailure(ctx, errCtx)
+				return
 			}
 			reporter.EnsurePublished(ctx)
 		}()
@@ -790,20 +823,37 @@ func (e *OpenAICompatExecutor) executeImagesStream(ctx context.Context, auth *cl
 				chunk := bytes.Clone(buffer[:n])
 				helps.AppendAPIResponseChunk(ctx, e.cfg, chunk)
 				observer.Feed(chunk)
+				// Count completed-image events across read boundaries; markers fully
+				// inside the carried tail were already counted on the previous read.
+				scan := append(markerTail, chunk...)
+				completedImages += openAICompatCountImageCompletedEvents(scan) - openAICompatCountImageCompletedEvents(markerTail)
+				if len(scan) > openAICompatImageMarkerTail {
+					scan = scan[len(scan)-openAICompatImageMarkerTail:]
+				}
+				markerTail = bytes.Clone(scan)
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Payload: chunk}:
+					if completedImages >= requestedImages {
+						streamCompleted = true
+					}
 				case <-ctx.Done():
 					return
 				}
 			}
 			if errRead != nil {
 				if errRead != io.EOF {
+					if streamCompleted && openAICompatIsContextCancelErr(ctx, errRead) {
+						return
+					}
+					streamFailed = true
 					helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 					reporter.PublishFailure(ctx, errRead)
 					select {
 					case out <- cliproxyexecutor.StreamChunk{Err: errRead}:
 					case <-ctx.Done():
 					}
+				} else if ctx.Err() == nil {
+					streamCompleted = true
 				}
 				return
 			}
@@ -936,6 +986,88 @@ func openAICompatAuthHasRefreshToken(auth *cliproxyauth.Auth) bool {
 		return true
 	}
 	return false
+}
+
+func openAICompatIsContextCancelErr(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+		if cause := context.Cause(ctx); cause != nil && errors.Is(err, cause) {
+			return true
+		}
+	}
+	return false
+}
+
+func openAICompatChunkIsTerminal(responseFormat sdktranslator.Format, chunk []byte) bool {
+	switch responseFormat {
+	case sdktranslator.FormatClaude:
+		return bytes.Contains(chunk, []byte(`"type":"message_stop"`))
+	case sdktranslator.FormatOpenAIResponse:
+		return bytes.Contains(chunk, []byte(`"type":"response.completed"`)) || bytes.Contains(chunk, []byte(`"type":"response.incomplete"`))
+	default:
+		return false
+	}
+}
+
+// openAICompatImageMarkerTail is the number of trailing bytes carried between
+// reads so a completed-image marker split across reads is still counted.
+const openAICompatImageMarkerTail = 64
+
+var openAICompatImageCompletedMarkers = [][]byte{
+	[]byte(`"type":"image_generation.completed"`),
+	[]byte(`"type":"image_edit.completed"`),
+}
+
+func openAICompatCountImageCompletedEvents(data []byte) int64 {
+	var count int64
+	for _, marker := range openAICompatImageCompletedMarkers {
+		count += int64(bytes.Count(data, marker))
+	}
+	return count
+}
+
+func openAICompatRequestedImageCount(payload []byte, contentType string) int64 {
+	if len(payload) == 0 {
+		return 1
+	}
+	if json.Valid(payload) {
+		if n := gjson.GetBytes(payload, "n").Int(); n > 1 {
+			return n
+		}
+		return 1
+	}
+	mediaType, params, errParse := mime.ParseMediaType(contentType)
+	if errParse != nil || !strings.HasPrefix(strings.ToLower(strings.TrimSpace(mediaType)), "multipart/") {
+		return 1
+	}
+	boundary := strings.TrimSpace(params["boundary"])
+	if boundary == "" {
+		return 1
+	}
+	reader := multipart.NewReader(bytes.NewReader(payload), boundary)
+	for {
+		part, errNext := reader.NextPart()
+		if errNext != nil {
+			break
+		}
+		if part.FormName() == "n" {
+			raw, errRead := io.ReadAll(io.LimitReader(part, 32))
+			_ = part.Close()
+			if errRead == nil {
+				if n, errConv := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64); errConv == nil && n > 1 {
+					return n
+				}
+			}
+			return 1
+		}
+		_ = part.Close()
+	}
+	return 1
 }
 
 func openAICompatImageEndpointPath(opts cliproxyexecutor.Options) string {
