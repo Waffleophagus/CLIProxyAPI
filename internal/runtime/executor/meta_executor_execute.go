@@ -273,8 +273,9 @@ func (e *MetaExecutor) translateMetaCompleted(ctx context.Context, req cliproxye
 			switch eventType {
 			case "response.output_item.done":
 				xaiCollectOutputItemDone(eventData, outputItemsByIndex, &outputItemsFallback)
-			case "response.completed", "response.incomplete":
+			case "response.completed", "response.incomplete", "response.done":
 				completedData := patchCodexCompletedOutput(eventData, outputItemsByIndex, outputItemsFallback)
+				_, completedData = normalizeMetaTerminalEventForTranslation(completedData, eventType)
 				var param any
 				out := sdktranslator.TranslateNonStream(ctx, prepared.to, prepared.responseFormat, req.Model, prepared.originalPayload, prepared.body, completedData, &param)
 				if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
@@ -512,15 +513,36 @@ func metaStreamEventError(eventData []byte) error {
 	return wrapMetaUpstreamError(statusCode, eventData)
 }
 
+func isMetaTerminalResponseEvent(eventType string) bool {
+	return eventType == "response.completed" || eventType == "response.incomplete" || eventType == "response.done"
+}
+
+func normalizeMetaTerminalEventForTranslation(eventData []byte, eventType string) (string, []byte) {
+	if eventType != "response.done" {
+		return eventType, eventData
+	}
+	targetType := "response.completed"
+	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(eventData, "response.status").String()), "incomplete") {
+		targetType = "response.incomplete"
+	}
+	normalized, errSet := sjson.SetBytes(eventData, "type", targetType)
+	if errSet != nil {
+		return eventType, eventData
+	}
+	return targetType, normalized
+}
+
 func metaAsCompletedEvent(data []byte) ([]byte, bool) {
 	trimmed := bytes.TrimSpace(data)
 	if !gjson.ValidBytes(trimmed) {
 		return nil, false
 	}
 	root := gjson.ParseBytes(trimmed)
-	switch root.Get("type").String() {
-	case "response.completed", "response.incomplete":
-		return trimmed, true
+	eventType := root.Get("type").String()
+	switch eventType {
+	case "response.completed", "response.incomplete", "response.done":
+		_, normalized := normalizeMetaTerminalEventForTranslation(trimmed, eventType)
+		return normalized, true
 	}
 	if root.Get("object").String() == "response" || root.Get("output").Exists() {
 		wrapped, errSet := sjson.SetRawBytes([]byte(`{"type":"response.completed"}`), "response", trimmed)
