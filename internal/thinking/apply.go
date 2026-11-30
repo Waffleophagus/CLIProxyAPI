@@ -233,7 +233,7 @@ func applyThinking(body, sourceBody []byte, model string, fromFormat string, toF
 		}
 		return body, nil
 	}
-	if fromFormat == "claude" && providerFormat == "claude" && !suffixResult.HasSuffix && !gjson.GetBytes(body, "thinking").Exists() {
+	if fromFormat == "claude" && providerFormat == "claude" && !suffixResult.HasSuffix && (!gjson.GetBytes(body, "thinking").Exists() || gjson.GetBytes(body, "thinking").Type == gjson.Null) {
 		// Native Claude effort is independent of thinking activation. Preserve the
 		// model's thinking default unless a suffix or explicit summary changes it.
 		return applySummaryConfigForProvider(body, providerFormat, baseModel, providerKey, modelInfo, summaryConfig), nil
@@ -242,15 +242,30 @@ func applyThinking(body, sourceBody []byte, model string, fromFormat string, toF
 		return applyUserDefinedModel(body, modelInfo, fromFormat, providerFormat, providerKey, suffixResult, sourceConfig, nativeResponses, summaryConfig)
 	}
 	if modelInfo.Thinking == nil {
+		if responseTarget {
+			stripped := stripResponsesEffort(body)
+			if len(stripped) != len(body) {
+				log.WithFields(log.Fields{
+					"model":    baseModel,
+					"provider": providerFormat,
+				}).Debug("thinking: model does not support thinking, stripping config |")
+				return stripped, nil
+			}
+			log.WithFields(log.Fields{
+				"provider": providerFormat,
+				"model":    baseModel,
+			}).Debug("thinking: model does not support thinking, passthrough |")
+			return body, nil
+		}
 		config := extractThinkingConfig(body, providerFormat)
-		if hasThinkingConfig(config) || summaryConfig.Mode != SummaryUnspecified {
+		// Blank or null thinking fields carry no config but must still be stripped.
+		hasRawThinkingField := (providerFormat == "claude" && gjson.GetBytes(body, "thinking").Exists()) ||
+			(providerFormat == "openai" && gjson.GetBytes(body, "reasoning_effort").Exists())
+		if hasThinkingConfig(config) || summaryConfig.Mode != SummaryUnspecified || hasRawThinkingField {
 			log.WithFields(log.Fields{
 				"model":    baseModel,
 				"provider": providerFormat,
 			}).Debug("thinking: model does not support thinking, stripping config |")
-			if responseTarget {
-				return stripResponsesEffort(body), nil
-			}
 			return StripThinkingConfig(body, providerFormat), nil
 		}
 		log.WithFields(log.Fields{
@@ -672,11 +687,12 @@ func reasoningEffortFromConfig(config ThinkingConfig) string {
 // When type="enabled" without budget_tokens, output_config.effort is preserved if present;
 // otherwise returns ModeAuto to indicate the user wants thinking enabled with default budget.
 func extractClaudeConfig(body []byte) ThinkingConfig {
+	thinkingNode := gjson.GetBytes(body, "thinking")
 	thinkingType := gjson.GetBytes(body, "thinking.type").String()
 	if thinkingType == "disabled" {
 		return ThinkingConfig{Mode: ModeNone, Budget: 0}
 	}
-	if !gjson.GetBytes(body, "thinking").Exists() || thinkingType == "adaptive" || thinkingType == "auto" {
+	if !thinkingNode.Exists() || thinkingNode.Type == gjson.Null || thinkingType == "adaptive" || thinkingType == "auto" {
 		// Claude output_config.effort also applies when thinking is omitted.
 		// We only treat it as a thinking config when effort is explicitly present;
 		// otherwise we passthrough and let upstream defaults apply.
@@ -698,7 +714,7 @@ func extractClaudeConfig(body []byte) ThinkingConfig {
 	}
 
 	// Check budget_tokens
-	if budget := gjson.GetBytes(body, "thinking.budget_tokens"); budget.Exists() {
+	if budget := gjson.GetBytes(body, "thinking.budget_tokens"); budget.Type == gjson.Number {
 		value := int(budget.Int())
 		switch value {
 		case 0:
@@ -740,12 +756,8 @@ func extractClaudeConfig(body []byte) ThinkingConfig {
 // The "none" value is treated specially to return ModeNone.
 func extractOpenAIConfig(body []byte) ThinkingConfig {
 	// Check reasoning_effort (OpenAI Chat Completions format)
-	if effort := gjson.GetBytes(body, "reasoning_effort"); effort.Exists() {
-		value := effort.String()
-		if value == "none" {
-			return ThinkingConfig{Mode: ModeNone, Budget: 0}
-		}
-		return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(value)}
+	if effort := gjson.GetBytes(body, "reasoning_effort"); effort.Type == gjson.String {
+		return thinkingConfigFromLevelString(effort.String())
 	}
 
 	return ThinkingConfig{}
@@ -759,15 +771,32 @@ func extractOpenAIConfig(body []byte) ThinkingConfig {
 // This is similar to OpenAI but uses nested field "reasoning.effort" instead of "reasoning_effort".
 func extractCodexConfig(body []byte) ThinkingConfig {
 	// Check reasoning.effort (Codex / OpenAI Responses API format)
-	if effort := gjson.GetBytes(body, "reasoning.effort"); effort.Exists() {
-		value := effort.String()
-		if value == "none" {
-			return ThinkingConfig{Mode: ModeNone, Budget: 0}
-		}
-		return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(value)}
+	if effort := gjson.GetBytes(body, "reasoning.effort"); effort.Type == gjson.String {
+		return thinkingConfigFromLevelString(effort.String())
 	}
 
 	return ThinkingConfig{}
+}
+
+// thinkingConfigFromLevelString maps an effort string to a config. Blank values
+// yield an empty config; known levels are lowercased while custom vendor levels
+// keep their casing.
+func thinkingConfigFromLevelString(raw string) ThinkingConfig {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ThinkingConfig{}
+	}
+	lower := strings.ToLower(trimmed)
+	switch lower {
+	case "none":
+		return ThinkingConfig{Mode: ModeNone, Budget: 0}
+	case "auto":
+		return ThinkingConfig{Mode: ModeAuto, Budget: -1}
+	}
+	if _, ok := ConvertLevelToBudget(lower); ok {
+		return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(lower)}
+	}
+	return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(trimmed)}
 }
 
 // extractCodexUsageConfig returns the last effective Responses update for usage
