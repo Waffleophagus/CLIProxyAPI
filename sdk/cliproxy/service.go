@@ -6,6 +6,7 @@ package cliproxy
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pricing"
@@ -118,8 +119,14 @@ type Service struct {
 	// cooldownStateStore persists runtime cooldown state when enabled.
 	cooldownStateStore coreauth.CooldownStateStore
 
-	// shutdownOnce ensures shutdown is called only once.
+	// shutdownOnce ensures shutdown teardown runs only once.
 	shutdownOnce sync.Once
+
+	// shutdownRefreshWaiters counts concurrent Shutdown calls waiting for auto-refresh saves.
+	shutdownRefreshWaiters atomic.Int32
+
+	// shutdownCleanupStarted records whether one-time shutdown teardown has begun.
+	shutdownCleanupStarted atomic.Bool
 
 	applyPprofConfigContextFn    func(context.Context, *config.Config) bool
 	updateServerClientsContextFn func(context.Context, *config.Config) bool
