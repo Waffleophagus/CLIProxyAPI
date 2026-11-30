@@ -1993,3 +1993,52 @@ func TestConvertOpenAIRequestToCodexParallelToolCalls(t *testing.T) {
 		})
 	}
 }
+
+func TestConvertOpenAIRequestToCodex_ReasoningEffortNullAndEmpty(t *testing.T) {
+	tests := []struct {
+		name            string
+		field           string
+		wantCodexEffort string
+	}{
+		{
+			name:            "null reasoning_effort falls back to medium",
+			field:           `"reasoning_effort":null,`,
+			wantCodexEffort: "medium",
+		},
+		{
+			name:            "empty reasoning_effort falls back to medium",
+			field:           `"reasoning_effort":"",`,
+			wantCodexEffort: "medium",
+		},
+		{
+			name:            "whitespace reasoning_effort falls back to medium",
+			field:           `"reasoning_effort":"   ",`,
+			wantCodexEffort: "medium",
+		},
+		{
+			name:            "non-string reasoning_effort falls back to medium",
+			field:           `"reasoning_effort":123,`,
+			wantCodexEffort: "medium",
+		},
+		{
+			name:            "trimmed string reasoning_effort preserved",
+			field:           `"reasoning_effort":" high ",`,
+			wantCodexEffort: "high",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := []byte(`{"model":"gpt-5.4",` + tt.field + `"messages":[{"role":"user","content":"hi"}]}`)
+
+			codexOut, errCodex := ConvertOpenAIRequestToCodex("gpt-5.4", input, true)
+			if errCodex != nil {
+				t.Fatalf("ConvertOpenAIRequestToCodex() error = %v", errCodex)
+			}
+			codexEffort := gjson.GetBytes(codexOut, "reasoning.effort")
+			if codexEffort.Type != gjson.String || codexEffort.String() != tt.wantCodexEffort {
+				t.Fatalf("codex reasoning.effort = %s (type %v), want %q; output=%s", codexEffort.Raw, codexEffort.Type, tt.wantCodexEffort, string(codexOut))
+			}
+		})
+	}
+}

@@ -310,6 +310,8 @@ func ConvertCodexResponseToOpenAI(_ context.Context, modelName string, originalR
 		}
 		template, _ = sjson.SetBytes(template, "choices.0.finish_reason", finishReason)
 		template, _ = sjson.SetBytes(template, "choices.0.native_finish_reason", nativeFinishReason)
+	} else if dataType == "response.failed" || dataType == "error" {
+		return [][]byte{buildCodexFailedOpenAIError(rootResult)}
 	} else if dataType == "response.output_item.added" {
 		itemResult := rootResult.Get("item")
 		if itemResult.Exists() && itemResult.Get("type").String() == "message" {
@@ -543,6 +545,9 @@ func ConvertCodexResponseToOpenAINonStream(_ context.Context, _ string, original
 	rootResult := gjson.ParseBytes(rawJSON)
 	// Verify this is a terminal response event.
 	responseType := rootResult.Get("type").String()
+	if responseType == "response.failed" || responseType == "error" {
+		return buildCodexFailedOpenAIError(rootResult)
+	}
 	if responseType != "response.completed" && responseType != "response.incomplete" {
 		return []byte{}
 	}
@@ -622,7 +627,6 @@ func ConvertCodexResponseToOpenAINonStream(_ context.Context, _ string, original
 							if text := summaryItem.Get("text").String(); text != "" {
 								reasoningText += text
 							}
-							break
 						}
 					}
 				}
@@ -751,6 +755,40 @@ func ConvertCodexResponseToOpenAINonStream(_ context.Context, _ string, original
 	}
 
 	return template
+}
+
+func buildCodexFailedOpenAIError(rootResult gjson.Result) []byte {
+	errNode := rootResult.Get("response.error")
+	if !errNode.Exists() || errNode.Type == gjson.Null {
+		errNode = rootResult.Get("error")
+	}
+	var msg string
+	if errNode.Type == gjson.String {
+		msg = strings.TrimSpace(errNode.String())
+	} else {
+		msg = strings.TrimSpace(errNode.Get("message").String())
+	}
+	if msg == "" {
+		msg = strings.TrimSpace(rootResult.Get("message").String())
+	}
+	if msg == "" {
+		msg = "upstream response failed"
+	}
+	errType := strings.TrimSpace(errNode.Get("type").String())
+	if errType == "" {
+		errType = "server_error"
+	}
+	errJSON := []byte(`{"error":{"message":"","type":""}}`)
+	errJSON, _ = sjson.SetBytes(errJSON, "error.message", msg)
+	errJSON, _ = sjson.SetBytes(errJSON, "error.type", errType)
+	code := errNode.Get("code")
+	if !code.Exists() || code.Type == gjson.Null {
+		code = rootResult.Get("code")
+	}
+	if code.Exists() && code.Type != gjson.Null && strings.TrimSpace(code.String()) != "" {
+		errJSON, _ = sjson.SetBytes(errJSON, "error.code", strings.TrimSpace(code.String()))
+	}
+	return errJSON
 }
 
 func codexAnnotationResults(value gjson.Result) []gjson.Result {
