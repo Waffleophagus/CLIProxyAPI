@@ -152,7 +152,9 @@ upstream:
     # response-steering: false # Experimental full-duplex Responses WebSocket steering.
     # orphan-delegation-compatibility: false # Convert orphan codex_app delegation outputs to user messages.
     # Hold back handshake/heartbeat frames until the first generated event so in-stream
-    # server_is_overloaded rejections can fail over to another credential. Bounded by
+    # server_is_overloaded rejections and structured billing quota exhaustion
+    # (insufficient_quota / credit_balance_exhausted) can fail over to another credential;
+    # once output/tool events commit the stream, errors are delivered in-stream. Bounded by
     # 48 frames / 1 MiB, not time; set stream-bootstrap-timeout (e.g. "20s") when a
     # reverse proxy with a read timeout sits in front.
     # stream-bootstrap-buffering: false
