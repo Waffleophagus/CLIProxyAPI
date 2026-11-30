@@ -363,6 +363,33 @@ func appendPath(path []string, key string) []string {
 	return newPath
 }
 
+// isPreservedPointerBoolPath reports whether path targets a pointer-backed *bool
+// field whose explicit false value must survive zero-value pruning on save.
+func isPreservedPointerBoolPath(path []string) bool {
+	if len(path) == 0 {
+		return false
+	}
+	switch path[len(path)-1] {
+	case "cache-user-id", "disable-cooling":
+		return true
+	case "disable-codex-cloaking":
+		// Only codex-api-key[].disable-codex-cloaking is pointer-backed (*bool);
+		// global codex.disable-codex-cloaking is a plain bool whose false is the default.
+		return len(path) == 2 && path[0] == "codex-api-key"
+	case "stabilize-device-profile", "inject-diagnostics":
+		return len(path) == 2 && path[0] == "claude-header-defaults"
+	case "session-affinity-subagents":
+		return len(path) == 2 && path[0] == "routing"
+	case "https":
+		return len(path) == 2 && path[0] == "tailscale"
+	case "enabled":
+		return (len(path) == 2 && path[0] == "usage-tracking") ||
+			(len(path) == 3 && path[0] == "usage-tracking" && path[1] == "pricing")
+	default:
+		return false
+	}
+}
+
 // isKnownDefaultValue returns true if the given node at the specified path
 // represents a known default value that should not be written to the config file.
 // This prevents non-zero defaults from polluting the config.
@@ -378,16 +405,28 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 		return false
 	}
 
-	// Pointer-backed booleans (such as cache-user-id and disable-cooling): explicit false is meaningful and must be preserved.
-	if len(path) > 0 && (path[len(path)-1] == "cache-user-id" || path[len(path)-1] == "disable-cooling") && node != nil && node.Kind == yaml.ScalarNode && node.Tag == "!!bool" {
+	// Pointer-backed booleans (such as cache-user-id, disable-cooling, and
+	// codex-api-key[].disable-codex-cloaking): explicit values are meaningful
+	// and must be preserved.
+	if isPreservedPointerBoolPath(path) && node != nil && node.Kind == yaml.ScalarNode && node.Tag == "!!bool" {
 		return false
 	}
 
-	// A parent mapping carrying an explicit session-date-pin-days value must
+	// A parent mapping carrying an explicit pointer-backed scalar override must
 	// survive the zero-value check below, or the new key is never written.
 	if node != nil && node.Kind == yaml.MappingNode {
 		if pinIdx := findMapKeyIndex(node, "session-date-pin-days"); pinIdx >= 0 {
 			return false
+		}
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			keyNode := node.Content[i]
+			valNode := node.Content[i+1]
+			if keyNode == nil || valNode == nil {
+				continue
+			}
+			if valNode.Kind == yaml.ScalarNode && valNode.Tag == "!!bool" && isPreservedPointerBoolPath(appendPath(path, keyNode.Value)) {
+				return false
+			}
 		}
 	}
 
