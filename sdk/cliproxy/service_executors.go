@@ -20,6 +20,8 @@ type openAICompatibilityRegistrationCache struct {
 
 type openAICompatibilityRegistrationEntry struct {
 	providerKey string
+	compatName  string
+	baseURL     string
 	models      []*ModelInfo
 }
 
@@ -53,6 +55,8 @@ func newOpenAICompatibilityRegistrationCacheForConfig(cfg *config.Config) *openA
 		}
 		entry := &openAICompatibilityRegistrationEntry{
 			providerKey: util.OpenAICompatibleProviderKey(providerName),
+			compatName:  compatName,
+			baseURL:     strings.TrimSpace(compat.BaseURL),
 			models:      buildOpenAICompatibilityConfigModels(compat),
 		}
 		cache.byIndex[i] = entry
@@ -72,12 +76,21 @@ func (c *openAICompatibilityRegistrationCache) lookup(auth *coreauth.Auth, compa
 	}
 	if auth != nil && auth.AuthSourceKind() == coreauth.AuthSourceConfig && auth.Attributes != nil {
 		if index, errIndex := strconv.Atoi(strings.TrimSpace(auth.Attributes[coreauth.AttributeConfigIndex])); errIndex == nil {
-			entry, ok := c.byIndex[index]
-			return entry, ok
+			if entry, ok := c.byIndex[index]; ok && openAICompatMatchesAuth(entry.compatName, entry.baseURL, compatName, auth) {
+				return entry, true
+			}
 		}
 	}
 	entry, ok := c.byName[strings.ToLower(strings.TrimSpace(compatName))]
-	return entry, ok
+	if !ok || entry == nil {
+		return nil, false
+	}
+	if auth != nil && auth.Attributes != nil {
+		if attrBase := strings.TrimSpace(auth.Attributes["base_url"]); attrBase != "" && !configBaseURLsEqual(entry.baseURL, attrBase) {
+			return nil, false
+		}
+	}
+	return entry, true
 }
 
 func (s *Service) ensureExecutorsForAuth(a *coreauth.Auth) {
