@@ -817,12 +817,15 @@ func (st *claudeToResponsesState) finalizeReasoningItem(status string, nextSeq f
 }
 
 func (st *claudeToResponsesState) finalizeAssistantMessage(nextSeq func() int) [][]byte {
+	return st.finalizeAssistantMessageWithStatus(claudeResponsesOutputStatus(st.StopReason), nextSeq)
+}
+
+func (st *claudeToResponsesState) finalizeAssistantMessageWithStatus(status string, nextSeq func() int) [][]byte {
 	if !st.MessageOpen {
 		return nil
 	}
 	fullText := st.TextBuf.String()
 	outputIndex := st.messageOutputIndex()
-	status := claudeResponsesOutputStatus(st.StopReason)
 	var out [][]byte
 	done := []byte(`{"type":"response.output_text.done","sequence_number":0,"item_id":"","output_index":0,"content_index":0,"text":"","logprobs":[]}`)
 	done, _ = sjson.SetBytes(done, "sequence_number", nextSeq())
@@ -1263,52 +1266,29 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 
 		completed = st.RequestEcho.apply(completed, "response.")
 
-		// Build response.output from aggregated state
-		outputsWrapper := []byte(`{"arr":[]}`)
-		// reasoning items
-		for _, reasoning := range st.ReasoningItems {
-			status := reasoning.Status
-			if status == "" {
-				status = "completed"
+		completed = st.applyTerminalOutputsAndUsage(completed)
+		st.CompletedEmitted = true
+		out = append(out, emitEvent(eventType, completed))
+	case "error":
+		if st.ReasoningActive || st.ReasoningItemID != "" {
+			reasoningStatus := "incomplete"
+			if st.ReasoningDeltasDone {
+				reasoningStatus = "completed"
 			}
-			item := []byte(`{"id":"","type":"reasoning","status":"completed","encrypted_content":"","summary":[]}`)
-			item, _ = sjson.SetBytes(item, "id", reasoning.ID)
-			item, _ = sjson.SetBytes(item, "status", status)
-			item, _ = sjson.SetBytes(item, "encrypted_content", reasoning.Signature)
-			summary := []byte(`{"type":"summary_text","text":""}`)
-			summary, _ = sjson.SetBytes(summary, "text", reasoning.Text)
-			item = translatorcommon.SetRawArrayItems(item, "summary", [][]byte{summary})
-			outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, fmt.Sprintf("arr.%d", reasoning.OutputIndex), item)
+			out = append(out, st.finalizeReasoningItem(reasoningStatus, nextSeq)...)
 		}
-		// assistant message items
-		for _, message := range st.MessageItems {
-			item := []byte(`{"id":"","type":"message","status":"completed","content":[{"type":"output_text","annotations":[],"logprobs":[],"text":""}],"role":"assistant"}`)
-			item, _ = sjson.SetBytes(item, "id", message.ID)
-			item, _ = sjson.SetBytes(item, "status", message.Status)
-			item, _ = sjson.SetBytes(item, "content.0.text", message.Text)
-			if len(message.Annotations) > 0 {
-				item, _ = sjson.SetBytes(item, "content.0.annotations", message.Annotations)
+		if st.MessageOpen {
+			msgStatus := "incomplete"
+			if !st.InTextBlock {
+				msgStatus = "completed"
 			}
-			outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, fmt.Sprintf("arr.%d", message.OutputIndex), item)
+			out = append(out, st.finalizeAssistantMessageWithStatus(msgStatus, nextSeq)...)
 		}
-		// web_search_call items
-		for _, item := range st.WebSearchItems {
-			status := item.Status
-			if status == "" {
-				status = "completed"
-			}
-			rendered := item.render()
-			rendered, _ = sjson.SetBytes(rendered, "status", status)
-			outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, fmt.Sprintf("arr.%d", item.OutputIndex), rendered)
-		}
-		// function_call items (in ascending index order for determinism)
-		if len(st.FuncArgsBuf) > 0 {
-			// collect indices
-			idxs := make([]int, 0, len(st.FuncArgsBuf))
-			for idx := range st.FuncArgsBuf {
+		if len(st.FuncCallIDs) > 0 {
+			idxs := make([]int, 0, len(st.FuncCallIDs))
+			for idx := range st.FuncCallIDs {
 				idxs = append(idxs, idx)
 			}
-			// simple sort (small N), avoid adding new imports
 			for i := 0; i < len(idxs); i++ {
 				for j := i + 1; j < len(idxs); j++ {
 					if idxs[j] < idxs[i] {
@@ -1317,78 +1297,232 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 				}
 			}
 			for _, idx := range idxs {
-				status := st.FuncItemStatus[idx]
-				if status == "" {
-					status = "completed"
+				if st.FuncItemDone[idx] {
+					continue
 				}
-				args := ""
-				if !st.FuncCustom[idx] && status == "completed" {
-					args = "{}"
+				callStatus := "incomplete"
+				if st.FuncBlockStopped[idx] {
+					callStatus = "completed"
 				}
-				if b := st.FuncArgsBuf[idx]; b != nil && b.Len() > 0 {
-					args = b.String()
+				if callStatus == "incomplete" && st.isApplyPatch(st.FuncNames[idx]) {
+					out = append(out, st.finalizeInterruptedApplyPatchItem(idx, nextSeq)...)
+					continue
 				}
-				callID := st.FuncCallIDs[idx]
-				name := st.FuncNames[idx]
-				if callID == "" && st.CurrentFCID != "" {
-					callID = st.CurrentFCID
-				}
-				if st.isToolSearch(name) {
-					outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, fmt.Sprintf("arr.%d", st.FuncOutputIndices[idx]), buildResponsesToolSearchCallItem(callID, status, args))
-				} else if st.FuncCustom[idx] {
-					item := []byte(`{"id":"","type":"custom_tool_call","status":"completed","input":"","call_id":"","name":""}`)
-					item, _ = sjson.SetBytes(item, "id", fmt.Sprintf("ctc_%s", callID))
-					item, _ = sjson.SetBytes(item, "status", status)
-					input := ""
-					if patchCall := st.ApplyPatchCalls[fmt.Sprint(idx)]; patchCall != nil {
-						input = patchCall.Decoder.Input()
-					} else {
-						input = unwrapCustomToolInput(args)
-					}
-					item, _ = sjson.SetBytes(item, "input", input)
-					item, _ = sjson.SetBytes(item, "call_id", callID)
-					item = st.applyFunctionCallNamespaceFields(item, name, "")
-					outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, fmt.Sprintf("arr.%d", st.FuncOutputIndices[idx]), item)
-				} else {
-					item := []byte(`{"id":"","type":"function_call","status":"completed","arguments":"","call_id":"","name":""}`)
-					item, _ = sjson.SetBytes(item, "id", fmt.Sprintf("fc_%s", callID))
-					item, _ = sjson.SetBytes(item, "status", status)
-					item, _ = translatorcommon.SetStringWithoutHTMLEscape(item, "arguments", args)
-					item, _ = sjson.SetBytes(item, "call_id", callID)
-					item = st.applyFunctionCallNamespaceFields(item, name, "")
-					outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, fmt.Sprintf("arr.%d", st.FuncOutputIndices[idx]), item)
+				out = append(out, st.finalizeFuncItem(idx, callStatus, nextSeq)...)
+				if st.ToolInputError() != nil {
+					return out
 				}
 			}
 		}
-		if gjson.GetBytes(outputsWrapper, "arr.#").Int() > 0 {
-			completed, _ = sjson.SetRawBytes(completed, "response.output", []byte(gjson.GetBytes(outputsWrapper, "arr").Raw))
+		for _, item := range st.WebSearchItems {
+			if !item.Emitted {
+				wsStatus := "incomplete"
+				if len(item.Results) > 0 {
+					wsStatus = "completed"
+				}
+				out = append(out, st.finalizeWebSearchWithStatus(item, wsStatus, nextSeq)...)
+			}
 		}
 
-		reasoningLength := 0
-		for _, reasoning := range st.ReasoningItems {
-			reasoningLength += len(reasoning.Text)
+		createdAt := st.CreatedAt
+		if createdAt <= 0 {
+			createdAt = time.Now().Unix()
 		}
-		reasoningTokens := int64(reasoningLength / 4)
-		usagePresent := st.Usage.HasUsage || reasoningTokens > 0
-		if usagePresent {
-			inputTokens, outputTokens, totalTokens, cachedTokens := st.Usage.OpenAIResponsesUsage()
-			completed, _ = sjson.SetBytes(completed, "response.usage.input_tokens", inputTokens)
-			completed, _ = sjson.SetBytes(completed, "response.usage.input_tokens_details.cached_tokens", cachedTokens)
-			completed, _ = sjson.SetBytes(completed, "response.usage.output_tokens", outputTokens)
-			completed, _ = sjson.SetBytes(completed, "response.usage.output_tokens_details.reasoning_tokens", reasoningTokens)
-			if totalTokens > 0 || st.Usage.HasUsage {
-				completed, _ = sjson.SetBytes(completed, "response.usage.total_tokens", totalTokens)
-			}
+		failed := []byte(`{"type":"response.failed","sequence_number":0,"response":{"id":"","object":"response","created_at":0,"status":"failed","background":false,"error":null,"incomplete_details":null,"output":[]}}`)
+		failed, _ = sjson.SetBytes(failed, "sequence_number", nextSeq())
+		failed, _ = sjson.SetBytes(failed, "response.id", st.ResponseID)
+		failed, _ = sjson.SetBytes(failed, "response.created_at", createdAt)
+		failed, _ = sjson.SetRawBytes(failed, "response.error", buildClaudeErrorResponsesObject(root))
+		failed = st.RequestEcho.apply(failed, "response.")
+		if (!st.RequestEcho.hasModel || st.RequestEcho.model == "") && modelName != "" {
+			failed, _ = sjson.SetBytes(failed, "response.model", modelName)
 		}
+		failed = st.applyTerminalOutputsAndUsage(failed)
 		st.CompletedEmitted = true
-		out = append(out, emitEvent(eventType, completed))
+		out = append(out, emitEvent("response.failed", failed))
 	}
 
 	return noSSEOutput(out)
 }
 
+// applyTerminalOutputsAndUsage writes the aggregated output items and usage
+// onto a terminal response event (response.completed/incomplete/failed).
+func (st *claudeToResponsesState) applyTerminalOutputsAndUsage(terminal []byte) []byte {
+	// Build response.output from aggregated state
+	outputsWrapper := []byte(`{"arr":[]}`)
+	// reasoning items
+	for _, reasoning := range st.ReasoningItems {
+		status := reasoning.Status
+		if status == "" {
+			status = "completed"
+		}
+		item := []byte(`{"id":"","type":"reasoning","status":"completed","encrypted_content":"","summary":[]}`)
+		item, _ = sjson.SetBytes(item, "id", reasoning.ID)
+		item, _ = sjson.SetBytes(item, "status", status)
+		item, _ = sjson.SetBytes(item, "encrypted_content", reasoning.Signature)
+		summary := []byte(`{"type":"summary_text","text":""}`)
+		summary, _ = sjson.SetBytes(summary, "text", reasoning.Text)
+		item = translatorcommon.SetRawArrayItems(item, "summary", [][]byte{summary})
+		outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, fmt.Sprintf("arr.%d", reasoning.OutputIndex), item)
+	}
+	// assistant message items
+	for _, message := range st.MessageItems {
+		item := []byte(`{"id":"","type":"message","status":"completed","content":[{"type":"output_text","annotations":[],"logprobs":[],"text":""}],"role":"assistant"}`)
+		item, _ = sjson.SetBytes(item, "id", message.ID)
+		item, _ = sjson.SetBytes(item, "status", message.Status)
+		item, _ = sjson.SetBytes(item, "content.0.text", message.Text)
+		if len(message.Annotations) > 0 {
+			item, _ = sjson.SetBytes(item, "content.0.annotations", message.Annotations)
+		}
+		outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, fmt.Sprintf("arr.%d", message.OutputIndex), item)
+	}
+	// web_search_call items
+	for _, item := range st.WebSearchItems {
+		status := item.Status
+		if status == "" {
+			status = "completed"
+		}
+		rendered := item.render()
+		rendered, _ = sjson.SetBytes(rendered, "status", status)
+		outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, fmt.Sprintf("arr.%d", item.OutputIndex), rendered)
+	}
+	// function_call items (in ascending index order for determinism)
+	if len(st.FuncArgsBuf) > 0 {
+		// collect indices
+		idxs := make([]int, 0, len(st.FuncArgsBuf))
+		for idx := range st.FuncArgsBuf {
+			idxs = append(idxs, idx)
+		}
+		// simple sort (small N), avoid adding new imports
+		for i := 0; i < len(idxs); i++ {
+			for j := i + 1; j < len(idxs); j++ {
+				if idxs[j] < idxs[i] {
+					idxs[i], idxs[j] = idxs[j], idxs[i]
+				}
+			}
+		}
+		for _, idx := range idxs {
+			status := st.FuncItemStatus[idx]
+			if status == "" {
+				status = "completed"
+			}
+			args := ""
+			if !st.FuncCustom[idx] && status == "completed" {
+				args = "{}"
+			}
+			if b := st.FuncArgsBuf[idx]; b != nil && b.Len() > 0 {
+				args = b.String()
+			}
+			callID := st.FuncCallIDs[idx]
+			name := st.FuncNames[idx]
+			if callID == "" && st.CurrentFCID != "" {
+				callID = st.CurrentFCID
+			}
+			if st.isToolSearch(name) {
+				outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, fmt.Sprintf("arr.%d", st.FuncOutputIndices[idx]), buildResponsesToolSearchCallItem(callID, status, args))
+			} else if st.FuncCustom[idx] {
+				item := []byte(`{"id":"","type":"custom_tool_call","status":"completed","input":"","call_id":"","name":""}`)
+				item, _ = sjson.SetBytes(item, "id", fmt.Sprintf("ctc_%s", callID))
+				item, _ = sjson.SetBytes(item, "status", status)
+				input := ""
+				if patchCall := st.ApplyPatchCalls[fmt.Sprint(idx)]; patchCall != nil {
+					input = patchCall.Decoder.Input()
+				} else {
+					input = unwrapCustomToolInput(args)
+				}
+				item, _ = sjson.SetBytes(item, "input", input)
+				item, _ = sjson.SetBytes(item, "call_id", callID)
+				item = st.applyFunctionCallNamespaceFields(item, name, "")
+				outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, fmt.Sprintf("arr.%d", st.FuncOutputIndices[idx]), item)
+			} else {
+				item := []byte(`{"id":"","type":"function_call","status":"completed","arguments":"","call_id":"","name":""}`)
+				item, _ = sjson.SetBytes(item, "id", fmt.Sprintf("fc_%s", callID))
+				item, _ = sjson.SetBytes(item, "status", status)
+				item, _ = translatorcommon.SetStringWithoutHTMLEscape(item, "arguments", args)
+				item, _ = sjson.SetBytes(item, "call_id", callID)
+				item = st.applyFunctionCallNamespaceFields(item, name, "")
+				outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, fmt.Sprintf("arr.%d", st.FuncOutputIndices[idx]), item)
+			}
+		}
+	}
+	if gjson.GetBytes(outputsWrapper, "arr.#").Int() > 0 {
+		terminal, _ = sjson.SetRawBytes(terminal, "response.output", []byte(gjson.GetBytes(outputsWrapper, "arr").Raw))
+	}
+
+	reasoningLength := 0
+	for _, reasoning := range st.ReasoningItems {
+		reasoningLength += len(reasoning.Text)
+	}
+	reasoningTokens := int64(reasoningLength / 4)
+	usagePresent := st.Usage.HasUsage || reasoningTokens > 0
+	if usagePresent {
+		inputTokens, outputTokens, totalTokens, cachedTokens := st.Usage.OpenAIResponsesUsage()
+		terminal, _ = sjson.SetBytes(terminal, "response.usage.input_tokens", inputTokens)
+		terminal, _ = sjson.SetBytes(terminal, "response.usage.input_tokens_details.cached_tokens", cachedTokens)
+		terminal, _ = sjson.SetBytes(terminal, "response.usage.output_tokens", outputTokens)
+		terminal, _ = sjson.SetBytes(terminal, "response.usage.output_tokens_details.reasoning_tokens", reasoningTokens)
+		if totalTokens > 0 || st.Usage.HasUsage {
+			terminal, _ = sjson.SetBytes(terminal, "response.usage.total_tokens", totalTokens)
+		}
+	}
+	return terminal
+}
+
+// finalizeInterruptedApplyPatchItem closes an unfinished apply_patch custom tool
+// call as incomplete when an upstream error interrupts the stream before
+// content_block_stop, without replacing the upstream error with invalid_tool_arguments.
+func (st *claudeToResponsesState) finalizeInterruptedApplyPatchItem(idx int, nextSeq func() int) [][]byte {
+	if st.FuncItemDone[idx] {
+		return nil
+	}
+	if st.FuncItemDone == nil {
+		st.FuncItemDone = make(map[int]bool)
+	}
+	st.FuncItemDone[idx] = true
+	if st.FuncItemStatus == nil {
+		st.FuncItemStatus = make(map[int]string)
+	}
+	st.FuncItemStatus[idx] = "incomplete"
+
+	callID := st.FuncCallIDs[idx]
+	if callID == "" {
+		callID = st.CurrentFCID
+	}
+	name := st.FuncNames[idx]
+	outputIndex := st.functionOutputIndex(idx)
+	input := ""
+	if patchCall := st.ApplyPatchCalls[fmt.Sprint(idx)]; patchCall != nil {
+		input = patchCall.Decoder.Input()
+	}
+	itemDone := []byte(`{"type":"response.output_item.done","sequence_number":0,"output_index":0,"item":{"id":"","type":"custom_tool_call","status":"incomplete","input":"","call_id":"","name":""}}`)
+	itemDone, _ = sjson.SetBytes(itemDone, "sequence_number", nextSeq())
+	itemDone, _ = sjson.SetBytes(itemDone, "output_index", outputIndex)
+	itemDone, _ = sjson.SetBytes(itemDone, "item.id", fmt.Sprintf("ctc_%s", callID))
+	itemDone, _ = sjson.SetBytes(itemDone, "item.input", input)
+	itemDone, _ = sjson.SetBytes(itemDone, "item.call_id", callID)
+	itemDone = st.applyFunctionCallNamespaceFields(itemDone, name, "item")
+	st.InFuncBlock = false
+	return [][]byte{emitEvent("response.output_item.done", itemDone)}
+}
+
+// buildClaudeErrorResponsesObject maps a Claude error payload to a Responses error object.
+func buildClaudeErrorResponsesObject(root gjson.Result) []byte {
+	code := strings.TrimSpace(root.Get("error.type").String())
+	if code == "" {
+		code = "api_error"
+	}
+	msg := strings.TrimSpace(root.Get("error.message").String())
+	if msg == "" {
+		msg = "Upstream Claude error"
+	}
+	errJSON := []byte(`{"code":"","message":""}`)
+	errJSON, _ = sjson.SetBytes(errJSON, "code", code)
+	errJSON, _ = sjson.SetBytes(errJSON, "message", msg)
+	return errJSON
+}
+
 // ConvertClaudeResponseToOpenAIResponsesNonStream aggregates Claude SSE into a single OpenAI Responses JSON.
-func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) []byte {
+func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) []byte {
 	rawJSON, nativeModel := translatorcommon.ClaudeMessagesJSONToSSE(rawJSON)
 	// Aggregate Claude SSE lines into a single OpenAI Responses JSON (non-stream)
 	// We follow the same aggregation logic as the streaming variant but produce
@@ -1425,11 +1559,21 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 
 	// Aggregation state
 	var (
-		responseID  string
-		createdAt   int64
-		stopReason  string
-		usageTokens claudeResponsesUsageTokens
+		responseID      string
+		createdAt       int64
+		stopReason      string
+		usageTokens     claudeResponsesUsageTokens
+		failed          bool
+		failedErrorRoot gjson.Result
 	)
+
+	if len(chunks) == 0 && gjson.ValidBytes(rawJSON) {
+		root := gjson.ParseBytes(rawJSON)
+		if root.Get("type").String() == "error" {
+			failed = true
+			failedErrorRoot = root
+		}
+	}
 
 	type nonStreamOutputItem struct {
 		outputIndex   int
@@ -1443,6 +1587,7 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 		args          strings.Builder
 		inputSnapshot string
 		results       []byte
+		stopped       bool
 	}
 
 	blockToItem := make(map[int]*nonStreamOutputItem)
@@ -1642,29 +1787,50 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 
 		case "content_block_stop":
 			// Output items are finalized after all deltas have been aggregated.
+			if item := blockToItem[int(root.Get("index").Int())]; item != nil {
+				item.stopped = true
+			}
 
 		case "message_delta":
 			usageTokens.Merge(root.Get("usage"))
 			if value := root.Get("delta.stop_reason"); value.Exists() {
 				stopReason = value.String()
 			}
+
+		case "error":
+			failed = true
+			failedErrorRoot = root
+		}
+		if failed {
+			break
 		}
 	}
 
 	// Populate base fields
 	_, responseStatus, incompleteDetails := claudeResponsesTerminalState(stopReason)
+	if failed {
+		responseStatus = "failed"
+		incompleteDetails = nil
+		if createdAt <= 0 {
+			createdAt = time.Now().Unix()
+		}
+		out, _ = sjson.SetRawBytes(out, "error", buildClaudeErrorResponsesObject(failedErrorRoot))
+	}
 	out, _ = sjson.SetBytes(out, "id", responseID)
 	out, _ = sjson.SetBytes(out, "created_at", createdAt)
 	out, _ = sjson.SetBytes(out, "status", responseStatus)
 	if len(incompleteDetails) > 0 {
 		out, _ = sjson.SetRawBytes(out, "incomplete_details", incompleteDetails)
 	}
-	if claudeStopReasonPauseTurn(stopReason) {
+	if !failed && claudeStopReasonPauseTurn(stopReason) {
 		out, _ = sjson.SetBytes(out, "end_turn", false)
 	}
 
 	// Inject request echo fields as top-level (similar to streaming variant)
 	out = st.RequestEcho.apply(out, "")
+	if failed && (!st.RequestEcho.hasModel || st.RequestEcho.model == "") && modelName != "" {
+		out, _ = sjson.SetBytes(out, "model", modelName)
+	}
 
 	// A native response's model is authoritative; otherwise retain request echo
 	// behavior, including the existing SSE path.
@@ -1678,6 +1844,14 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 		itemStatus := "completed"
 		if responseStatus == "incomplete" && i == len(outputItems)-1 {
 			itemStatus = "incomplete"
+		} else if failed {
+			if outputItem.itemType == "web_search_call" {
+				if len(outputItem.results) == 0 {
+					itemStatus = "incomplete"
+				}
+			} else if !outputItem.stopped {
+				itemStatus = "incomplete"
+			}
 		}
 		var item []byte
 		switch outputItem.itemType {
@@ -1690,8 +1864,12 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 			summary, _ = sjson.SetBytes(summary, "text", outputItem.text.String())
 			item, _ = sjson.SetRawBytes(item, "summary", translatorcommon.JoinRawArray([][]byte{summary}))
 		case "web_search_call":
+			wsStatus := itemStatus
+			if !failed {
+				wsStatus = claudeResponsesWebSearchStatus(stopReason, itemStatus, len(outputItem.results) > 0)
+			}
 			item = buildResponsesWebSearchCallItem(outputItem.callID, claudeWebSearchQuery(outputItem.args.String()), outputItem.results)
-			item, _ = sjson.SetBytes(item, "status", claudeResponsesWebSearchStatus(stopReason, itemStatus, len(outputItem.results) > 0))
+			item, _ = sjson.SetBytes(item, "status", wsStatus)
 		case "message":
 			item = []byte(`{"id":"","type":"message","status":"completed","content":[{"type":"output_text","annotations":[],"logprobs":[],"text":""}],"role":"assistant"}`)
 			item, _ = sjson.SetBytes(item, "id", outputItem.id)
@@ -1711,16 +1889,22 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 				input := ""
 				if st.isApplyPatch(outputItem.name) {
 					patchCall := &translatorcommon.ApplyPatchCallState{}
-					if _, errPushArguments := patchCall.PushArguments(outputItem.args.String()); errPushArguments != nil {
-						st.SetToolInputError(errPushArguments)
-						return []byte(gjson.GetBytes(translatorcommon.ApplyPatchFailure(responseID, 0), "response").Raw)
+					if failed && itemStatus == "incomplete" {
+						if _, errPushArguments := patchCall.PushArguments(outputItem.args.String()); errPushArguments == nil {
+							input = patchCall.Decoder.Input()
+						}
+					} else {
+						if _, errPushArguments := patchCall.PushArguments(outputItem.args.String()); errPushArguments != nil {
+							st.SetToolInputError(errPushArguments)
+							return []byte(gjson.GetBytes(translatorcommon.ApplyPatchFailure(responseID, 0), "response").Raw)
+						}
+						_, fullInput, errFinishArguments := finishClaudeApplyPatchArguments(patchCall, outputItem.args.String(), outputItem.inputSnapshot)
+						if errFinishArguments != nil {
+							st.SetToolInputError(errFinishArguments)
+							return []byte(gjson.GetBytes(translatorcommon.ApplyPatchFailure(responseID, 0), "response").Raw)
+						}
+						input = fullInput
 					}
-					_, fullInput, errFinishArguments := finishClaudeApplyPatchArguments(patchCall, outputItem.args.String(), outputItem.inputSnapshot)
-					if errFinishArguments != nil {
-						st.SetToolInputError(errFinishArguments)
-						return []byte(gjson.GetBytes(translatorcommon.ApplyPatchFailure(responseID, 0), "response").Raw)
-					}
-					input = fullInput
 				} else {
 					input = unwrapCustomToolInput(outputItem.args.String())
 				}
