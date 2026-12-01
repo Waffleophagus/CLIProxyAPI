@@ -390,6 +390,33 @@ func isPreservedPointerBoolPath(path []string) bool {
 	}
 }
 
+// containsPreservedPointerBool reports whether a mapping, or any mapping nested
+// under it, carries an explicit pointer-backed bool. Nested mappings matter
+// when only a deeper override (such as usage-tracking.pricing.enabled) is set.
+func containsPreservedPointerBool(path []string, node *yaml.Node) bool {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		keyNode, valNode := node.Content[i], node.Content[i+1]
+		if keyNode == nil || valNode == nil {
+			continue
+		}
+		childPath := appendPath(path, keyNode.Value)
+		switch valNode.Kind {
+		case yaml.ScalarNode:
+			if valNode.Tag == "!!bool" && isPreservedPointerBoolPath(childPath) {
+				return true
+			}
+		case yaml.MappingNode:
+			if containsPreservedPointerBool(childPath, valNode) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // isKnownDefaultValue returns true if the given node at the specified path
 // represents a known default value that should not be written to the config file.
 // This prevents non-zero defaults from polluting the config.
@@ -418,15 +445,8 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 		if pinIdx := findMapKeyIndex(node, "session-date-pin-days"); pinIdx >= 0 {
 			return false
 		}
-		for i := 0; i+1 < len(node.Content); i += 2 {
-			keyNode := node.Content[i]
-			valNode := node.Content[i+1]
-			if keyNode == nil || valNode == nil {
-				continue
-			}
-			if valNode.Kind == yaml.ScalarNode && valNode.Tag == "!!bool" && isPreservedPointerBoolPath(appendPath(path, keyNode.Value)) {
-				return false
-			}
+		if containsPreservedPointerBool(path, node) {
+			return false
 		}
 	}
 

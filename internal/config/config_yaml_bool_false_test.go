@@ -212,3 +212,31 @@ func TestIsKnownDefaultValue_PointerBoolMappingSurvivalAndScope(t *testing.T) {
 		t.Fatalf("dynamic payload.override.params mapping with only https: false should not match pointer-backed https exemption")
 	}
 }
+
+func TestSaveConfigPreserveComments_NestedPointerBoolExplicitFalseOnly(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if errWrite := os.WriteFile(configPath, []byte("port: 8317\n"), 0o600); errWrite != nil {
+		t.Fatalf("os.WriteFile() error = %v", errWrite)
+	}
+
+	falseVal := false
+	cfg := &Config{}
+	cfg.Port = 8317
+	// Only the nested override is set; usage-tracking.enabled stays nil.
+	cfg.UsageTracking.Pricing.Enabled = &falseVal
+
+	if errSave := SaveConfigPreserveComments(configPath, cfg); errSave != nil {
+		t.Fatalf("SaveConfigPreserveComments() error = %v", errSave)
+	}
+	savedBytes, errRead := os.ReadFile(configPath)
+	if errRead != nil {
+		t.Fatalf("os.ReadFile() error = %v", errRead)
+	}
+	loaded, errLoad := LoadConfig(configPath)
+	if errLoad != nil {
+		t.Fatalf("LoadConfig() error = %v", errLoad)
+	}
+	if got := loaded.UsageTracking.Pricing.Enabled; got == nil || *got {
+		t.Fatalf("usage-tracking.pricing.enabled = %v, want explicit false:\n%s", got, savedBytes)
+	}
+}
