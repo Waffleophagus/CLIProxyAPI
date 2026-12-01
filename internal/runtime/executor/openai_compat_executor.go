@@ -806,7 +806,7 @@ func (e *OpenAICompatExecutor) executeImagesStream(ctx context.Context, auth *cl
 		var streamCompleted bool
 		var streamFailed bool
 		var completedImages int64
-		var markerTail []byte
+		var completionCounter helps.ImageStreamCompletionCounter
 		defer func() {
 			observer.Finish()
 			if errClose := httpResp.Body.Close(); errClose != nil {
@@ -825,14 +825,9 @@ func (e *OpenAICompatExecutor) executeImagesStream(ctx context.Context, auth *cl
 				chunk := bytes.Clone(buffer[:n])
 				helps.AppendAPIResponseChunk(ctx, e.cfg, chunk)
 				observer.Feed(chunk)
-				// Count completed-image events across read boundaries; markers fully
-				// inside the carried tail were already counted on the previous read.
-				scan := append(markerTail, chunk...)
-				completedImages += openAICompatCountImageCompletedEvents(scan) - openAICompatCountImageCompletedEvents(markerTail)
-				if len(scan) > openAICompatImageMarkerTail {
-					scan = scan[len(scan)-openAICompatImageMarkerTail:]
-				}
-				markerTail = bytes.Clone(scan)
+				// An image counts only once its completed-event frame is fully in
+				// this chunk; the count is applied after the chunk is delivered.
+				completedImages += completionCounter.Feed(chunk)
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Payload: chunk}:
 					if completedImages >= requestedImages {
@@ -1014,23 +1009,6 @@ func openAICompatChunkIsTerminal(responseFormat sdktranslator.Format, chunk []by
 	default:
 		return false
 	}
-}
-
-// openAICompatImageMarkerTail is the number of trailing bytes carried between
-// reads so a completed-image marker split across reads is still counted.
-const openAICompatImageMarkerTail = 64
-
-var openAICompatImageCompletedMarkers = [][]byte{
-	[]byte(`"type":"image_generation.completed"`),
-	[]byte(`"type":"image_edit.completed"`),
-}
-
-func openAICompatCountImageCompletedEvents(data []byte) int64 {
-	var count int64
-	for _, marker := range openAICompatImageCompletedMarkers {
-		count += int64(bytes.Count(data, marker))
-	}
-	return count
 }
 
 func openAICompatRequestedImageCount(payload []byte, contentType string) int64 {
