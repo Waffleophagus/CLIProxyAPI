@@ -37,3 +37,22 @@ func TestImageStreamCompletionCounter_ByteByByte(t *testing.T) {
 		t.Fatalf("got %d completed events, want 2", total)
 	}
 }
+
+func TestImageStreamCompletionCounter_LargeFrameDoesNotCopyPerChunk(t *testing.T) {
+	var c ImageStreamCompletionCounter
+	if got := c.Feed([]byte(`data: {"type":"image_generation.completed","b64_json":"`)); got != 0 {
+		t.Fatalf("got %d, want 0", got)
+	}
+	chunk := make([]byte, 4096)
+	for i := range chunk {
+		chunk[i] = 'A'
+	}
+	allocs := testing.AllocsPerRun(256, func() { c.Feed(chunk) })
+	// Appending into the open frame is amortized; a per-chunk clone would allocate every call.
+	if allocs > 0.5 {
+		t.Fatalf("Feed allocated %.2f times per chunk while the frame is open; want amortized appends", allocs)
+	}
+	if got := c.Feed([]byte("\"}\n\n")); got != 1 {
+		t.Fatalf("got %d completed events, want 1", got)
+	}
+}

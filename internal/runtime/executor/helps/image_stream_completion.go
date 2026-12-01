@@ -29,6 +29,7 @@ func (c *ImageStreamCompletionCounter) Feed(chunk []byte) int64 {
 	}
 	c.pending = append(c.pending, chunk...)
 	var completed int64
+	consumed := false
 	for {
 		end, sepLen := imageStreamFrameEnd(c.pending, c.scanFrom)
 		if end < 0 {
@@ -43,6 +44,7 @@ func (c *ImageStreamCompletionCounter) Feed(chunk []byte) int64 {
 		}
 		c.pending = c.pending[end+sepLen:]
 		c.scanFrom = 0
+		consumed = true
 	}
 	if len(c.pending) > maxImageStreamPendingFrame {
 		c.pending = nil
@@ -54,9 +56,11 @@ func (c *ImageStreamCompletionCounter) Feed(chunk []byte) int64 {
 	if c.scanFrom < 0 {
 		c.scanFrom = 0
 	}
+	// Keep appending into the open frame's buffer; copy only the leftover after
+	// frames were consumed so the completed frames' storage can be released.
 	if len(c.pending) == 0 {
 		c.pending = nil
-	} else {
+	} else if consumed {
 		c.pending = bytes.Clone(c.pending)
 	}
 	return completed
