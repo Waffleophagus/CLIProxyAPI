@@ -97,11 +97,14 @@ func imageStreamFrameIsCompleted(frame []byte) bool {
 			data = append(data, bytes.TrimSpace(line[len("data:"):])...)
 		}
 	}
+	// A completed image always carries its JSON payload; a frame without valid
+	// data cannot have delivered an image, whatever its event name says.
+	if len(data) == 0 || !gjson.ValidBytes(data) {
+		return false
+	}
 	eventType := eventName
-	if len(data) > 0 && gjson.ValidBytes(data) {
-		if t := gjson.GetBytes(data, "type").String(); t != "" {
-			eventType = t
-		}
+	if t := gjson.GetBytes(data, "type").String(); t != "" {
+		eventType = t
 	}
 	return eventType == "image_generation.completed" || eventType == "image_edit.completed"
 }

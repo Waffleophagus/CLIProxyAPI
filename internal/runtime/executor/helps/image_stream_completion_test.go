@@ -20,7 +20,9 @@ func TestImageStreamCompletionCounter_FormatsAndEventNames(t *testing.T) {
 	var c ImageStreamCompletionCounter
 	stream := "data: {\"type\" : \"image_edit.completed\"}\r\n\r\n" + // whitespace around the separator, CRLF frames
 		"event: image_generation.completed\ndata: {\"b64_json\":\"x\"}\n\n" + // type only in the event name
-		"data: {\"type\":\"image_generation.partial_image\"}\n\n"
+		"data: {\"type\":\"image_generation.partial_image\"}\n\n" +
+		"event: image_generation.completed\n\n" + // no data: not a delivered image
+		"event: image_generation.completed\ndata: {\"b64_json\":\"trunc\n\n" // malformed data
 	if got := c.Feed([]byte(stream)); got != 2 {
 		t.Fatalf("got %d completed events, want 2", got)
 	}
