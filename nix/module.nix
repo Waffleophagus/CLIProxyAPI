@@ -1,6 +1,14 @@
-# NixOS module: services.cliproxyapi — systemd service for the Waffleophagus
-# fork of CLIProxyAPI. Modeled on the upstream module merged in nixpkgs
-# (nixos-unstable), so configuration carries over 1:1. Declarative settings are
+# NixOS module: services.waffleproxy — systemd service for the Waffleophagus
+# fork of CLIProxyAPI.
+#
+# The namespace is `waffleproxy` (not `cliproxyapi`) on purpose: nixpkgs
+# >= 26.11 ships its own `services.cliproxyapi` module for the upstream
+# release, and re-declaring that namespace collides with "option already
+# declared". A distinct namespace lets the two coexist — run the leaner fork,
+# the upstream service, or both.
+#
+# Modeled on the upstream module (nixos/modules/services/misc/cliproxyapi.nix),
+# so the option shape and hardening carry over. Declarative settings are
 # rendered to YAML; `._secret = "/path"` entries are substituted from
 # credential files at service start.
 flake:
@@ -12,23 +20,49 @@ flake:
   ...
 }:
 let
-  cfg = config.services.cliproxyapi;
+  cfg = config.services.waffleproxy;
   format = pkgs.formats.yaml { };
-  stateDir = "/var/lib/cliproxyapi";
+  stateDir = "/var/lib/waffleproxy";
   configPath = "${stateDir}/config.yaml";
+
+  # Effective (canonical) values, honouring both the v8 nested layout and the
+  # legacy flat keys the fork still reads (config_v8.go buildV8Paths).
+  serverPort = if (cfg.settings ? "port")
+    then cfg.settings.port
+    else (cfg.settings.server.port or 8317);
+  authDir = if (cfg.settings ? "auth-dir")
+    then cfg.settings."auth-dir"
+    else (cfg.settings.oauth.auth-dir or stateDir);
+  tailscaleEnabled = cfg.settings.tailscale.enabled or false;
+
+  # Render the canonical (v8) layout so the fork reads port/auth-dir from
+  # their nested locations regardless of which form the user supplied.
+  # Legacy flat keys are stripped from the rendered document (the app maps
+  # them onto the v8 paths itself, so keeping both is redundant).
+  finalSettings =
+    lib.recursiveUpdate
+      (lib.removeAttrs cfg.settings [ "port" "auth-dir" ])
+      {
+        server.port = serverPort;
+        oauth.auth-dir = authDir;
+      };
+
   secretsReplacement = utils.genJqSecretsReplacement {
     loadCredential = true;
-  } cfg.settings configPath;
+  } finalSettings configPath;
 in
 {
-  options.services.cliproxyapi = {
+  options.services.waffleproxy = {
     enable = lib.mkEnableOption "CLIProxyAPI (Waffleophagus fork)";
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = flake.packages.${pkgs.system}.cliproxyapi;
-      defaultText = lib.literalExpression "flake.packages.\${pkgs.system}.cliproxyapi";
-      description = "The CLIProxyAPI package to use.";
+      # The Svelte-UI build is the default; the UI-less build remains
+      # available as an explicit override
+      # (`cliproxyapi.packages.<system>.cliproxyapi`).
+      default = flake.packages.${pkgs.system}.cliproxyapi-with-ui;
+      defaultText = lib.literalMD "cliproxyapi.packages.${pkgs.system}.cliproxyapi-with-ui";
+      description = "Package providing the `cliproxyapi` binary.";
     };
 
     settings = lib.mkOption {
@@ -38,86 +72,77 @@ in
           server.port = lib.mkOption {
             type = lib.types.port;
             default = 8317;
-            description = "Port on which CLIProxyAPI listens.";
+            description = "TCP port the API listens on.";
           };
           oauth.auth-dir = lib.mkOption {
             type = lib.types.str;
             default = stateDir;
-            description = "Directory where OAuth tokens are stored.";
+            description = "Directory for OAuth token and credential files.";
           };
         };
       };
       default = { };
-      example = lib.literalExpression ''
+      example = lib.mkOptionData (lib.literalExpression ''
         {
-          server = {
-            host = "127.0.0.1";
-            port = 8317;
-          };
-          access.api-keys = [ { _secret = "/run/secrets/cliproxyapi-api-key"; } ];
-          management.secret-key._secret = "/run/secrets/cliproxyapi-management-key";
+          server = { port = 8317; };
+          oauth = { auth-dir = "/var/lib/waffleproxy"; };
         }
-      '';
+      '');
       description = ''
-        Configuration for CLIProxyAPI. See the fork's
-        `config.example.yaml` for available options. Secret values can be
-        loaded from files using `._secret = "/path/to/secret";`.
+        CLIProxyAPI YAML configuration. Secret values can be
+        specified by `._secret = "/path/to/file"` entries, which
+        are substituted at service start. See
+        `config.example.yaml` for available options.
       '';
     };
 
     environmentFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
-      example = "/run/secrets/cliproxyapi.env";
-      description = "Environment file as defined in {manpage}`systemd.exec(5)`.";
+      description = "Optional environment file for the service.";
     };
 
     openFirewall = lib.mkOption {
       type = lib.types.bool;
       default = false;
-      description = "Whether to open the firewall for {option}`services.cliproxyapi.settings.server.port`.";
+      description = "Open the API port in the NixOS firewall.";
     };
 
     user = lib.mkOption {
       type = lib.types.str;
-      default = "cliproxyapi";
-      description = "User account under which CLIProxyAPI runs.";
+      default = "waffleproxy";
+      description = "User running the service.";
     };
-
     group = lib.mkOption {
       type = lib.types.str;
-      default = "cliproxyapi";
-      description = "Group under which CLIProxyAPI runs.";
+      default = "waffleproxy";
+      description = "Group running the service.";
     };
   };
 
   config = lib.mkIf cfg.enable {
-    users.users = lib.mkIf (cfg.user == "cliproxyapi") {
-      cliproxyapi = {
+    users.users = lib.mkIf (cfg.user == "waffleproxy") {
+      waffleproxy = {
         isSystemUser = true;
         group = cfg.group;
         home = stateDir;
-        description = "CLIProxyAPI service user";
+        description = "CLIProxyAPI (Waffleophagus fork) service user";
       };
     };
 
-    users.groups = lib.mkIf (cfg.group == "cliproxyapi") {
-      cliproxyapi = { };
+    users.groups = lib.mkIf (cfg.group == "waffleproxy") {
+      waffleproxy = { };
     };
 
-    systemd.services.cliproxyapi = {
-      description = "Proxy that provides OpenAI/Gemini/Claude/Codex/Grok compatible API interfaces";
+    systemd.services.waffleproxy = {
+      description = "CLIProxyAPI (Waffleophagus fork) — OpenAI/Gemini/Claude/Codex/Grok compatible API interfaces";
       after = [ "network-online.target" ];
-      wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
-
-      preStart = secretsReplacement.script;
-
       serviceConfig = {
         Type = "simple";
         User = cfg.user;
         Group = cfg.group;
-        StateDirectory = "cliproxyapi";
+        StateDirectory = "waffleproxy";
         StateDirectoryMode = "0700";
         WorkingDirectory = stateDir;
         ExecStart = "${lib.getExe cfg.package} -config ${configPath}";
@@ -126,44 +151,42 @@ in
         LoadCredential = secretsReplacement.credentials;
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) [ cfg.environmentFile ];
 
-        # Hardening
+        # The OAuth credential directory must stay writable at runtime.
+        # (ProtectSystem=strict would otherwise make it read-only.)
+        ReadWritePaths = [ authDir ];
+
         CapabilityBoundingSet = "";
         NoNewPrivileges = true;
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        PrivateTmp = true;
         PrivateDevices = true;
-        PrivateUsers = true;
-        ProtectHostname = true;
         ProtectClock = true;
-        ProtectKernelTunables = true;
+        ProtectHome = true;
         ProtectKernelModules = true;
+        ProtectKernelTunables = true;
         ProtectKernelLogs = true;
         ProtectControlGroups = true;
         ProtectProc = "invisible";
-        ProcSubset = "pid";
-        RestrictAddressFamilies = [
-          "AF_INET"
-          "AF_INET6"
-        ];
+        ProtectSystem = "strict";
+        ProtectHostname = true;
+        ProtectEnvironment = true;
+        PrivateUsers = true;
+        PrivateTmp = true;
+        PrivateIPC = true;
         RestrictNamespaces = true;
-        RestrictSUIDSGID = true;
         RestrictRealtime = true;
-        RemoveIPC = true;
+        RestrictSUIDSGID = true;
+        # Tailscale's userspace networking (TUN) needs AF_NETLINK; keep the
+        # restriction tight when it is not configured.
+        RestrictAddressFamilies =
+          if tailscaleEnabled
+          then [ "AF_INET" "AF_INET6" "AF_NETLINK" ]
+          else [ "AF_INET" "AF_INET6" ];
+        SystemCallFilter = [ "@system-service" "~@privileged" "~@resources" ];
         LockPersonality = true;
-        MemoryDenyWriteExecute = true;
-        SystemCallArchitectures = "native";
-        SystemCallFilter = [
-          "@system-service"
-          "~@privileged"
-          "~@resources"
-        ];
-        UMask = "0077";
+        MemoryLockStrict = true;
+        RestrictFileSystems = true;
       };
     };
 
-    networking.firewall = lib.mkIf cfg.openFirewall {
-      allowedTCPPorts = [ cfg.settings.server.port ];
-    };
+    networking.firewall.allowedTCPPorts = lib.optional cfg.openFirewall serverPort;
   };
 }

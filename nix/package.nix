@@ -15,7 +15,8 @@
   buildGoModule,
   stdenv,
   nodejs,
-  pnpm_10_latest,
+  pnpm_10 ? null,        # nixpkgs >= 26.11
+  pnpm_10_latest ? null, # nixpkgs 26.05 (older series name)
   pnpmConfigHook,
   pnpmBuildHook,
   fetchPnpmDeps,
@@ -25,6 +26,9 @@
 }:
 
 let
+  # pnpm 10.x — nixpkgs renamed the series across releases
+  pnpmPkg = if pnpm_10 != null then pnpm_10 else pnpm_10_latest;
+
   # Go module dependency set hash (from `go mod download` vendoring).
   vendorHash = "sha256-y6cwoDAMih5dcLS7o+cO7KJSA8sg6dM3xiJEPMyfd9U=";
 
@@ -41,14 +45,14 @@ let
 
     nativeBuildInputs = [
       nodejs
-      pnpm_10_latest
+      pnpmPkg
       pnpmConfigHook
       pnpmBuildHook
     ];
 
     pnpmDeps = fetchPnpmDeps {
       inherit (finalAttrs) pname version;
-      pnpm = pnpm_10_latest;
+      pnpm = pnpmPkg;
       src = "${src}/web";
       fetcherVersion = 5;
       hash = pnpmHash;

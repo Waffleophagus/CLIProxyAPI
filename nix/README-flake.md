@@ -3,8 +3,12 @@
 This repo is importable as a Nix flake. The flake packages **this fork's own
 source**, so every commit is packaged as-is — no src-hash maintenance, ever.
 The only hashes that can go stale are the Go vendor hash and the pnpm store
-hash (they change only when `go.mod`/`go.sum` or `web/pnpm-lock.yaml` change),
-and `.github/workflows/flake.yml` auto-fixes and commits those.
+hash. The Go vendor hash covers the `go mod vendor` output, so it changes
+when `go.mod`/`go.sum` change **or** when a source file starts importing a
+new package from an already-required module. The pnpm hash changes when
+`web/pnpm-lock.yaml` changes. Update them manually if a build fails with a
+hash mismatch (re-derive with `nix build .#packages.<system>.cliproxyapi-with-ui`
+and copy the reported hash into `nix/package.nix`).
 
 ## Quick start (NixOS)
 
@@ -22,7 +26,7 @@ and `.github/workflows/flake.yml` auto-fixes and commits those.
 { inputs, ... }: {
   imports = [ inputs.cliproxyapi.nixosModules.default ];
 
-  services.cliproxyapi = {
+  services.waffleproxy = {
     enable = true;
     openFirewall = false;          # keep it local unless you need otherwise
     settings = {
@@ -35,11 +39,11 @@ and `.github/workflows/flake.yml` auto-fixes and commits those.
 }
 ```
 
-The module renders `settings` to `/var/lib/cliproxyapi/config.yaml` on every
+The module renders `settings` to `/var/lib/waffleproxy/config.yaml` on every
 start; any `._secret = "/path"` value is replaced with the contents of that
 file (passed in via systemd `LoadCredential`), so keys never live in the Nix
 store. OAuth logins persist in the `StateDirectory`
-(`/var/lib/cliproxyapi`).
+(`/var/lib/waffleproxy`).
 
 ## Outputs
 
@@ -48,15 +52,17 @@ store. OAuth logins persist in the `StateDirectory`
   UI built and embedded (default)
 - `packages.<system>.default` — alias for `cliproxyapi-with-ui`
 - `overlays.default` — adds `cliproxyapi` / `cliproxyapi-with-ui` to pkgs
-- `nixosModules.default` — `services.cliproxyapi`
+- `nixosModules.default` — `services.waffleproxy`
 
 To run the UI-less build with the management UI served as the placeholder
-page, set `services.cliproxyapi.package = inputs.cliproxyapi.packages.${pkgs.system}.cliproxyapi;`.
+page, set `services.waffleproxy.package = inputs.cliproxyapi.packages.${pkgs.system}.cliproxyapi;`.
 
 ## Notes
 
-- The default nixpkgs input is pinned to `nixos-26.05`; PR it if you need
+- The default nixpkgs input is pinned to `nixos-26.11`; PR it if you need
   something else.
-- `services.cliproxyapi` here is modeled on the upstream module merged in
-  nixpkgs (nixos-unstable), so configs port over 1:1.
+- The module is named `services.waffleproxy` (not `services.cliproxyapi`) so
+  it can coexist with nixpkgs' built-in `services.cliproxyapi` module (present
+  in nixpkgs >= 26.11) without an "option already declared" collision. It is
+  modeled on that upstream module, so configs port over 1:1.
 - Version string = the git commit the package was built from.
