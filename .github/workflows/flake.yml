@@ -7,7 +7,7 @@
 #      patches nix/package.nix, rebuilds, and pushes the fix — so the flake
 #      stays importable without manual hash churn.
 #   2. Weekly (Monday 06:00 UTC): bump the nixpkgs input to the latest
-#      nixos-26.05 commit, rebuild, fix hashes if needed, and push
+#      nixos-26.11 commit, rebuild, fix hashes if needed, and push
 #      flake.lock + package.nix.
 #
 # Requires no secrets: uses the default GITHUB_TOKEN with contents:write.
@@ -47,9 +47,27 @@ jobs:
 
       - uses: cachix/install-nix-action@v31
         with:
-          nix_path: nixpkgs=channel:nixos-26.05
+          nix_path: nixpkgs=channel:nixos-26.11
           extra_nix_config: |
             access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
+
+      # On the scheduled (Monday) run, bump the nixpkgs input to the latest
+      # nixos-26.11 commit before building, so the lockfile tracks the branch.
+      # Push-triggered runs build the existing inputs (no lockfile churn).
+      - name: Update nixpkgs input (scheduled runs only)
+        if: github.event_name == 'schedule'
+        run: |
+          set -uo pipefail
+          if nix flake lock --update-input nixpkgs; then
+            git add flake.lock
+            git diff --staged --quiet || {
+              git config user.name  "nix-flake-bot"
+              git config user.email "actions@github.com"
+              git commit -m "nix: bump nixpkgs input [skip nix-flake]"
+            }
+          else
+            echo "::warning::nixpkgs input update failed; building existing inputs"
+          fi
 
       - name: Build (auto-fix vendorHash/pnpmHash if stale)
         id: build
@@ -93,4 +111,18 @@ jobs:
           git config user.email "actions@github.com"
           git add nix/package.nix flake.lock
           git commit -m "nix: refresh hashes / flake.lock [skip nix-flake]"
-          git push
+          # Bounded retry: an unrelated push to main during the build makes
+          # this commit non-fast-forward. Fetch, rebase onto the new tip, and
+          # push again (up to 3 attempts).
+          for attempt in 1 2 3; do
+            if git push; then
+              echo "::notice::push succeeded (attempt $attempt)"
+              break
+            fi
+            echo "::notice::push rejected (attempt $attempt); rebasing onto new main"
+            if ! git fetch origin main && git rebase origin/main; then
+              echo "::error::rebase failed on attempt $attempt"
+              git rebase --abort 2>/dev/null || true
+              exit 1
+            fi
+          done

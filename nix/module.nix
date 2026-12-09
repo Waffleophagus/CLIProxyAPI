@@ -27,12 +27,15 @@ let
 
   # Effective (canonical) values, honouring both the v8 nested layout and the
   # legacy flat keys the fork still reads (config_v8.go buildV8Paths).
-  serverPort = if (cfg.settings ? "port")
-    then cfg.settings.port
-    else (cfg.settings.server.port or 8317);
-  authDir = if (cfg.settings ? "auth-dir")
-    then cfg.settings."auth-dir"
-    else (cfg.settings.oauth.auth-dir or stateDir);
+  # The app gives the canonical (v8 nested) field precedence in partially
+  # migrated configs, so an explicit `server.port` / `oauth.auth-dir` must win
+  # over a legacy flat key, not the other way round.
+  serverPort = if (cfg.settings ? "server" && cfg.settings.server ? "port")
+    then cfg.settings.server.port
+    else (cfg.settings.port or 8317);
+  authDir = if (cfg.settings ? "oauth" && cfg.settings.oauth ? "auth-dir")
+    then cfg.settings.oauth.auth-dir
+    else (cfg.settings."auth-dir" or stateDir);
   tailscaleEnabled = cfg.settings.tailscale.enabled or false;
 
   # Render the canonical (v8) layout so the fork reads port/auth-dir from
@@ -66,28 +69,14 @@ in
     };
 
     settings = lib.mkOption {
-      type = lib.types.submodule {
-        freeformType = format.type;
-        options = {
-          server.port = lib.mkOption {
-            type = lib.types.port;
-            default = 8317;
-            description = "TCP port the API listens on.";
-          };
-          oauth.auth-dir = lib.mkOption {
-            type = lib.types.str;
-            default = stateDir;
-            description = "Directory for OAuth token and credential files.";
-          };
-        };
-      };
+      type = format.type;
       default = { };
-      example = lib.mkOptionData (lib.literalExpression ''
+      example = lib.literalExpression ''
         {
           server = { port = 8317; };
           oauth = { auth-dir = "/var/lib/waffleproxy"; };
         }
-      '');
+      '';
       description = ''
         CLIProxyAPI YAML configuration. Secret values can be
         specified by `._secret = "/path/to/file"` entries, which
@@ -138,6 +127,10 @@ in
       description = "CLIProxyAPI (Waffleophagus fork) — OpenAI/Gemini/Claude/Codex/Grok compatible API interfaces";
       after = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
+      # LoadCredential only stages the credential files; the generated script
+      # is what actually renders config.yaml into StateDirectory before the
+      # first ExecStart.
+      preStart = secretsReplacement.script;
       serviceConfig = {
         Type = "simple";
         User = cfg.user;
@@ -183,7 +176,6 @@ in
         SystemCallFilter = [ "@system-service" "~@privileged" "~@resources" ];
         LockPersonality = true;
         MemoryLockStrict = true;
-        RestrictFileSystems = true;
       };
     };
 
