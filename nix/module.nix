@@ -126,6 +126,7 @@ in
     systemd.services.waffleproxy = {
       description = "CLIProxyAPI (Waffleophagus fork) — OpenAI/Gemini/Claude/Codex/Grok compatible API interfaces";
       after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
       # LoadCredential only stages the credential files; the generated script
       # is what actually renders config.yaml into StateDirectory before the
@@ -158,6 +159,7 @@ in
         ProtectKernelLogs = true;
         ProtectControlGroups = true;
         ProtectProc = "invisible";
+        ProcSubset = "pid";
         ProtectSystem = "strict";
         ProtectHostname = true;
         ProtectEnvironment = true;
@@ -174,8 +176,11 @@ in
           then [ "AF_INET" "AF_INET6" "AF_NETLINK" ]
           else [ "AF_INET" "AF_INET6" ];
         SystemCallFilter = [ "@system-service" "~@privileged" "~@resources" ];
+        SystemCallArchitectures = "native";
         LockPersonality = true;
         MemoryLockStrict = true;
+        MemoryDenyWriteExecute = true;
+        UMask = "0077";
       };
     };
 

@@ -57,8 +57,8 @@ jobs:
       - name: Update nixpkgs input (scheduled runs only)
         if: github.event_name == 'schedule'
         run: |
-          set -uo pipefail
-          if nix flake lock --update-input nixpkgs; then
+          set -euo pipefail
+          if nix flake update nixpkgs; then
             git add flake.lock
             git diff --staged --quiet || {
               git config user.name  "nix-flake-bot"
@@ -72,7 +72,7 @@ jobs:
       - name: Build (auto-fix vendorHash/pnpmHash if stale)
         id: build
         run: |
-          set -uo pipefail
+          set -euo pipefail
 
           fix_hash() {
             # $1 = flake attr to build, $2 = hash variable name in nix/package.nix
@@ -103,14 +103,17 @@ jobs:
 
       - name: Commit updated hashes / lockfile
         run: |
-          if git diff --quiet nix/package.nix flake.lock; then
+          # "Nothing to update" must mean both: no working-tree changes AND no
+          # commits left unpushed by earlier steps (e.g. the scheduled nixpkgs
+          # bump), or that commit would be silently dropped.
+          if git diff --quiet nix/package.nix flake.lock && [ -z "$(git log origin/main..HEAD)" ]; then
             echo "Nothing to update."
             exit 0
           fi
           git config user.name "nix-flake-bot"
           git config user.email "actions@github.com"
           git add nix/package.nix flake.lock
-          git commit -m "nix: refresh hashes / flake.lock [skip nix-flake]"
+          git diff --staged --quiet || git commit -m "nix: refresh hashes / flake.lock [skip nix-flake]"
           # Bounded retry: an unrelated push to main during the build makes
           # this commit non-fast-forward. Fetch, rebase onto the new tip, and
           # push again (up to 3 attempts).
@@ -126,3 +129,5 @@ jobs:
               exit 1
             fi
           done
+          echo "::error::push failed after 3 attempts"
+          exit 1

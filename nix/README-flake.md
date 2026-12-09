@@ -51,7 +51,8 @@ store. OAuth logins persist in the `StateDirectory`
 - `packages.<system>.cliproxyapi-with-ui` — server with the Svelte management
   UI built and embedded (default)
 - `packages.<system>.default` — alias for `cliproxyapi-with-ui`
-- `overlays.default` — adds `cliproxyapi` / `cliproxyapi-with-ui` to pkgs
+- `overlays.default` — adds `waffleproxy` / `waffleproxy-with-ui` to pkgs
+  (namespaced so it can coexist with nixpkgs' `cliproxyapi` package)
 - `nixosModules.default` — `services.waffleproxy`
 
 To run the UI-less build with the management UI served as the placeholder

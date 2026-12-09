@@ -7,8 +7,8 @@
       packages.<system>.cliproxyapi          — Go server binary (placeholder web UI)
       packages.<system>.cliproxyapi-with-ui  — server with the Svelte management UI embedded
       packages.<system>.default              — alias for cliproxyapi-with-ui
-      overlays.default                       — `cliproxyapi` / `cliproxyapi-with-ui` into pkgs
-      nixosModules.default                   — `services.cliproxyapi` (systemd service)
+      overlays.default                       — `waffleproxy` / `waffleproxy-with-ui` into pkgs
+      nixosModules.default                   — `services.waffleproxy` (systemd service)
   '';
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
@@ -27,8 +27,8 @@
     {
       overlays.default =
         final: prev: {
-          cliproxyapi = self.packages.${prev.system}.cliproxyapi;
-          cliproxyapi-with-ui = self.packages.${prev.system}.cliproxyapi-with-ui;
+          waffleproxy = self.packages.${prev.system}.cliproxyapi;
+          waffleproxy-with-ui = self.packages.${prev.system}.cliproxyapi-with-ui;
         };
 
       packages = forAllSystems (
