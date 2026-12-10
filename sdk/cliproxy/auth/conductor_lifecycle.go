@@ -442,14 +442,14 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 	now := time.Now()
 	if !existing.Disabled && existing.Status != StatusDisabled && !auth.Disabled && auth.Status != StatusDisabled {
 		if isFileSnapshot {
-			auth.ModelStates = existing.ModelStates
+			auth.ModelStates = cloneModelStates(existing.ModelStates)
 			auth.LastRefreshedAt = existing.LastRefreshedAt
 			if !credChanged {
 				auth.NextRefreshAfter = existing.NextRefreshAfter
 				auth.RefreshFailures = existing.RefreshFailures
 			}
 		} else if len(auth.ModelStates) == 0 && len(existing.ModelStates) > 0 {
-			auth.ModelStates = existing.ModelStates
+			auth.ModelStates = cloneModelStates(existing.ModelStates)
 		}
 		if isFileSnapshot {
 			if (auth.Status == "" || auth.Status == StatusActive) && existing.Status != "" {
@@ -508,7 +508,7 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 			auth.NextRetryAfter = existing.NextRetryAfter
 			// Preserve cooldown fields; keep the newest observation snapshot.
 			observation := mergeQuotaObservation(auth.Quota, existing.Quota)
-			auth.Quota = existing.Quota
+			auth.Quota = existing.Quota.Clone()
 			auth.Quota.ObservedAt = observation.ObservedAt
 			auth.Quota.Signals = observation.Signals
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
@@ -591,7 +591,11 @@ func reconcileReenabledAuthState(auth, existing *Auth, now time.Time) bool {
 	if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
 		return false
 	}
-	changed := false
+	changed := clearClaudeAccountOnHoldMetadata(auth)
+	if isClaudeAccountOnHoldResultError(auth.LastError) {
+		auth.LastError = nil
+		changed = true
+	}
 	for _, state := range auth.ModelStates {
 		if state == nil || state.Status != StatusDisabled {
 			continue

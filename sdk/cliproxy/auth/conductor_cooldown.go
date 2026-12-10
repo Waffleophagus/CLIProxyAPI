@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -283,7 +284,87 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) bool {
 			m.scheduler.upsertAuth(snapshot)
 		}
 	}
+	for _, snapshot := range snapshots {
+		if !m.applyAuthRegistryProjections(snapshot, now) {
+			m.scheduleAuthRegistryProjectionResync(snapshot)
+		}
+	}
 	return len(snapshots) > 0
+}
+
+const maxAuthRegistryProjectionRetries = 10
+
+// applyAuthRegistryProjections publishes the snapshot's per-model availability to
+// the global model registry. It returns false only when concurrent catalog
+// updates kept advancing the registration epoch across every retry.
+func (m *Manager) applyAuthRegistryProjections(snapshot *Auth, now time.Time) bool {
+	if m == nil || snapshot == nil || strings.TrimSpace(snapshot.ID) == "" {
+		return true
+	}
+	reg := registry.GetGlobalRegistry()
+	for retry := 0; retry < maxAuthRegistryProjectionRetries; retry++ {
+		// Hold m.mu.RLock across registration validation and registry commit so
+		// same-ID credential replacement (which mutates m.authEpochs/m.auths
+		// under m.mu.Lock) cannot interleave between the epoch check and
+		// ApplyClientModelProjections. Lock order is strictly m.mu -> reg.mutex.
+		m.mu.RLock()
+		current := m.auths[snapshot.ID]
+		sameRegistration := current != nil &&
+			current.RegistrationEpoch == snapshot.RegistrationEpoch &&
+			(m.authEpochs == nil || m.authEpochs[snapshot.ID] == snapshot.RegistrationEpoch)
+		if !sameRegistration {
+			m.mu.RUnlock()
+			return true
+		}
+		if current.Generation > snapshot.Generation {
+			snapshot = current.Clone()
+			now = time.Now()
+		}
+		supportedModels, regEpoch := reg.GetModelsAndEpochForClient(snapshot.ID)
+		if len(supportedModels) == 0 {
+			m.mu.RUnlock()
+			return true
+		}
+		projections := make([]registry.ClientModelProjection, 0, len(supportedModels))
+		for _, sm := range supportedModels {
+			if sm == nil || strings.TrimSpace(sm.ID) == "" {
+				continue
+			}
+			projections = append(projections, m.clientModelProjectionForAuth(snapshot, sm.ID, now))
+		}
+		if len(projections) == 0 {
+			m.mu.RUnlock()
+			return true
+		}
+		if m.beforeApplyRegistryProjectionsHook != nil {
+			m.beforeApplyRegistryProjectionsHook(snapshot.ID, regEpoch, retry)
+		}
+		applied := reg.ApplyClientModelProjections(snapshot.ID, regEpoch, snapshot.Generation, projections)
+		m.mu.RUnlock()
+		if applied {
+			return true
+		}
+		// If the catalog epoch is unchanged, ApplyClientModelProjections rejected
+		// a stale generation (a newer projection already won); do not retry.
+		if reg.ClientRegistrationEpoch(snapshot.ID) == regEpoch {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) scheduleAuthRegistryProjectionResync(snapshot *Auth) {
+	if m == nil || snapshot == nil || strings.TrimSpace(snapshot.ID) == "" {
+		return
+	}
+	go func(target *Auth) {
+		for {
+			runtime.Gosched()
+			if m.applyAuthRegistryProjections(target, time.Now()) {
+				return
+			}
+		}
+	}(snapshot)
 }
 
 // RestoreCooldownStates restores unexpired persisted cooldown records into registered auths.
@@ -338,7 +419,16 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 			m.scheduler.upsertAuth(snapshot)
 		}
 	}
+	var projectionErrs []error
+	for _, snapshot := range snapshotsByID {
+		if !m.applyAuthRegistryProjections(snapshot, now) {
+			projectionErrs = append(projectionErrs, fmt.Errorf("apply registry projections for auth %s: catalog epoch changed across %d attempts", snapshot.ID, maxAuthRegistryProjectionRetries))
+		}
+	}
 	m.persistCooldownStates(context.Background())
+	if len(projectionErrs) > 0 {
+		return errors.Join(projectionErrs...)
+	}
 	return nil
 }
 
@@ -1892,6 +1982,7 @@ func clearAuthStateOnSuccess(auth *Auth, now time.Time) {
 		auth.Unavailable = true
 		return
 	}
+	clearClaudeAccountOnHoldMetadata(auth)
 	auth.Unavailable = false
 	auth.Status = StatusActive
 	auth.StatusMessage = ""
@@ -1978,6 +2069,12 @@ func isRequestScopedError(err error) bool {
 	}
 	requestErr, ok := errors.AsType[cliproxyexecutor.RequestScopedError](err)
 	return ok && requestErr != nil && requestErr.IsRequestScoped()
+}
+
+// IsStreamTruncatedError reports whether err is a locally synthesized failure
+// for an accepted upstream stream that ended without a terminal frame.
+func IsStreamTruncatedError(err error) bool {
+	return isStreamTruncatedError(err)
 }
 
 // isStreamTruncatedError reports locally synthesized failures for accepted
@@ -2349,7 +2446,7 @@ func retryAfterFromError(err error) *time.Duration {
 	// expiry is not an invalid provider hint, so fall through to the wrapped
 	// error's own hint instead of surfacing the negative value.
 	switch rap.(type) {
-	case *poolCooldownTerminalError, *trustedRetryAfterError:
+	case *poolCooldownTerminalError, *poolRetryAfterError, *trustedRetryAfterError:
 		if inner := errors.Unwrap(err); inner != nil {
 			return retryAfterFromError(inner)
 		}

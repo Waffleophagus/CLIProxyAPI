@@ -1713,6 +1713,344 @@ func BenchmarkMerklePrefixMatcherMatch_100Turns(b *testing.B) {
 	}
 }
 
+func TestMerklePrefixMatcherUnbindSessionBeforePreservesLineage(t *testing.T) {
+	t.Parallel()
+
+	matcher := NewMerklePrefixMatcher(time.Hour)
+	defer matcher.Clear()
+	namespace := "lcp:v1:test-unbind-lineage:model:caller"
+
+	// 1. Bind parent conversation trajectory.
+	parentTurns := turnsFromTexts("p1", "p2", "p3", "p4", "p5", "p6")
+	parentRes := matcher.BindWithResult(namespace, parentTurns, "auth-1")
+	if parentRes.SessionID == "" {
+		t.Fatal("expected non-empty parent session ID")
+	}
+
+	// 2. Bind compacted continuation and extend it by one turn.
+	comp1 := turnsFromTexts("summary-of-p1-p3", "p4", "p5", "p6", "c1")
+	comp1Res := matcher.BindWithResult(namespace, comp1, "auth-1")
+	if !comp1Res.IsCompaction || comp1Res.ParentSessionID != parentRes.SessionID {
+		t.Fatalf("comp1 bind = %+v, want compaction with parent %q", comp1Res, parentRes.SessionID)
+	}
+	comp2 := turnsFromTexts("summary-of-p1-p3", "p4", "p5", "p6", "c1", "c2")
+	comp2Res := matcher.BindWithResult(namespace, comp2, "auth-1")
+	if comp2Res.SessionID != comp1Res.SessionID {
+		t.Fatalf("comp2 session = %q, want %q", comp2Res.SessionID, comp1Res.SessionID)
+	}
+
+	// 3. A stale unbind generation must not unbind the newer comp2 group.
+	matcher.UnbindSessionBefore(namespace, comp1Res.SessionID, "auth-1", comp1Res.AccessNumber)
+	if authIDs, _, okLookup := matcher.LookupSession(comp1Res.SessionID); !okLookup || len(authIDs) != 1 || authIDs[0] != "auth-1" {
+		t.Fatalf("comp2 should remain bound after stale-generation unbind: (%v, %v)", authIDs, okLookup)
+	}
+
+	// 4. Match comp3 (extending comp2), then unbind at the current access generation.
+	comp3 := turnsFromTexts("summary-of-p1-p3", "p4", "p5", "p6", "c1", "c2", "c3")
+	matchBefore, okBefore := matcher.Match(namespace, comp3)
+	if !okBefore || matchBefore.SessionID != comp1Res.SessionID || matchBefore.PrefixLength != len(comp2) {
+		t.Fatalf("match before unbind = (%+v, %v), want session=%q prefix=%d", matchBefore, okBefore, comp1Res.SessionID, len(comp2))
+	}
+	if !matcher.UnbindSessionBefore(namespace, comp1Res.SessionID, "auth-1", matchBefore.AccessNumber) {
+		t.Fatal("expected UnbindSessionBefore to unbind session at current generation")
+	}
+
+	// 5. Route bindings are cleared for read-only session lookups.
+	if authIDs, _, okLookup := matcher.LookupSession(comp1Res.SessionID); okLookup || len(authIDs) != 0 {
+		t.Fatalf("LookupSession after unbind = (%v, %v), want empty/false", authIDs, okLookup)
+	}
+
+	// 6. Prefix lineage and compaction identity remain intact.
+	matchAfter, okAfter := matcher.Match(namespace, comp3)
+	if !okAfter {
+		t.Fatal("expected comp3 to keep matching preserved lineage after UnbindSessionBefore")
+	}
+	if matchAfter.AuthID != "" {
+		t.Fatalf("matchAfter.AuthID = %q, want empty", matchAfter.AuthID)
+	}
+	if matchAfter.SessionID != comp1Res.SessionID {
+		t.Fatalf("matchAfter.SessionID = %q, want %q", matchAfter.SessionID, comp1Res.SessionID)
+	}
+	if matchAfter.ParentSessionID != parentRes.SessionID {
+		t.Fatalf("matchAfter.ParentSessionID = %q, want %q", matchAfter.ParentSessionID, parentRes.SessionID)
+	}
+	if !matchAfter.IsCompaction || matchAfter.PrefixLength != len(comp2) {
+		t.Fatalf("matchAfter = %+v, want IsCompaction=true PrefixLength=%d", matchAfter, len(comp2))
+	}
+
+	// 7. Rebinding to a different auth keeps the session identity.
+	otherBind := matcher.BindWithResult(namespace, comp3, "auth-2")
+	if otherBind.SessionID != comp1Res.SessionID || otherBind.ParentSessionID != parentRes.SessionID {
+		t.Fatalf("cross-auth rebind = %+v, want session=%q parent=%q", otherBind, comp1Res.SessionID, parentRes.SessionID)
+	}
+	if authIDs, _, okLookup := matcher.LookupSession(comp1Res.SessionID); !okLookup || len(authIDs) != 1 || authIDs[0] != "auth-2" {
+		t.Fatalf("LookupSession after rebind = (%v, %v), want [auth-2]", authIDs, okLookup)
+	}
+
+	// 8. If auth-2 is later unbound while an older trajectory still points to auth-1,
+	// LookupSession must report unbound rather than falling back to stale auth-1.
+	matcher.BindWithResult(namespace, comp2, "auth-1")
+	comp4 := turnsFromTexts("summary-of-p1-p3", "p4", "p5", "p6", "c1", "c2", "c3", "c4")
+	latestBind := matcher.BindWithResult(namespace, comp4, "auth-2")
+	if !matcher.UnbindSessionBefore(namespace, comp1Res.SessionID, "auth-2", latestBind.AccessNumber) {
+		t.Fatal("expected UnbindSessionBefore(auth-2) to succeed")
+	}
+	if authIDs, _, okLookup := matcher.LookupSession(comp1Res.SessionID); okLookup || len(authIDs) != 0 {
+		t.Fatalf("LookupSession fell back to stale older auth after latest auth unbound: (%v, %v)", authIDs, okLookup)
+	}
+
+	// 9. Touching an unbound group rebinds it.
+	matcher2 := NewMerklePrefixMatcher(time.Hour)
+	defer matcher2.Clear()
+	root := turnsFromTexts("t1", "t2")
+	rootRes := matcher2.BindWithResult(namespace, root, "auth-a")
+	if !matcher2.UnbindSessionBefore(namespace, rootRes.SessionID, "auth-a", rootRes.AccessNumber) {
+		t.Fatal("expected UnbindSessionBefore(auth-a) to succeed")
+	}
+	if !matcher2.Touch(namespace, root, "auth-b") {
+		t.Fatal("expected Touch(auth-b) on unbound group to succeed")
+	}
+	if authIDs, _, okLookup := matcher2.LookupSession(rootRes.SessionID); !okLookup || len(authIDs) != 1 || authIDs[0] != "auth-b" {
+		t.Fatalf("LookupSession after touch on unbound group = (%v, %v), want [auth-b]", authIDs, okLookup)
+	}
+}
+
+func TestMerklePrefixMatcherCompactionSessionIDStableAcrossTurnGrowth(t *testing.T) {
+	t.Parallel()
+
+	t.Run("head_summary_compaction", func(t *testing.T) {
+		t.Parallel()
+		matcher := NewMerklePrefixMatcher(time.Hour)
+		defer matcher.Clear()
+		namespace := "lcp:v1:test-comp-stable-head:model:caller"
+
+		parent := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u1"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a1"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u2"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a2"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u3"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a3"}}},
+		}
+		parentRes := matcher.BindWithResult(namespace, parent, "auth-1")
+
+		compShort := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "summary-A"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u3"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a3"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u4"}}},
+		}
+		compLong := append(append([]CanonicalTurn(nil), compShort...),
+			CanonicalTurn{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a4"}}},
+			CanonicalTurn{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u5"}}},
+		)
+		compDifferentSummary := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "summary-B"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u3"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a3"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u4"}}},
+		}
+
+		mShort, okShort := matcher.Match(namespace, compShort)
+		mLong, okLong := matcher.Match(namespace, compLong)
+		mDiff, okDiff := matcher.Match(namespace, compDifferentSummary)
+		if !okShort || !okLong || !okDiff {
+			t.Fatalf("expected all compaction matches to succeed: short=%v long=%v diff=%v", okShort, okLong, okDiff)
+		}
+		if mShort.ParentSessionID != parentRes.SessionID || mLong.ParentSessionID != parentRes.SessionID {
+			t.Fatalf("unexpected parent session IDs: short=%q long=%q want=%q", mShort.ParentSessionID, mLong.ParentSessionID, parentRes.SessionID)
+		}
+		if mShort.SessionID != mLong.SessionID {
+			t.Fatalf("head compaction sessionID drifted across turn growth: short=%q long=%q", mShort.SessionID, mLong.SessionID)
+		}
+		if mShort.SessionID == mDiff.SessionID {
+			t.Fatalf("distinct compaction summaries collided on sessionID %q", mShort.SessionID)
+		}
+	})
+
+	t.Run("mid_conversation_compaction_preserving_initial_prefix", func(t *testing.T) {
+		t.Parallel()
+		matcher := NewMerklePrefixMatcher(time.Hour)
+		defer matcher.Clear()
+		namespace := "lcp:v1:test-comp-stable-mid:model:caller"
+
+		parent := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "keep-u0"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "keep-a0"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "drop-u1"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "drop-a1"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "tail-u2"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "tail-a2"}}},
+		}
+		matcher.BindWithResult(namespace, parent, "auth-1")
+
+		midShort := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "keep-u0"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "keep-a0"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "mid-summary-1"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "tail-u2"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "tail-a2"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "new-u3"}}},
+		}
+		midLong := append(append([]CanonicalTurn(nil), midShort...),
+			CanonicalTurn{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "new-a3"}}},
+			CanonicalTurn{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "new-u4"}}},
+		)
+		midOther := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "keep-u0"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "keep-a0"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "mid-summary-2"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "tail-u2"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "tail-a2"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "new-u3"}}},
+		}
+
+		mShort, okShort := matcher.Match(namespace, midShort)
+		mLong, okLong := matcher.Match(namespace, midLong)
+		mOther, okOther := matcher.Match(namespace, midOther)
+		if !okShort || !okLong || !okOther {
+			t.Fatalf("expected all mid-compaction matches to succeed: short=%v long=%v other=%v", okShort, okLong, okOther)
+		}
+		if mShort.SessionID != mLong.SessionID {
+			t.Fatalf("mid compaction sessionID drifted across turn growth: short=%q long=%q", mShort.SessionID, mLong.SessionID)
+		}
+		if mShort.SessionID == mOther.SessionID {
+			t.Fatalf("distinct mid-compaction summaries collided on sessionID %q", mShort.SessionID)
+		}
+	})
+}
+
+func TestFastTurnFingerprintStripsVolatileThoughtSignatureMetadata(t *testing.T) {
+	t.Parallel()
+
+	wrap := func(extra string) []byte {
+		return []byte(`{"messages":[{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}` + extra + `}]}]}`)
+	}
+	fingerprint := func(payload []byte) string {
+		t.Helper()
+		turns := ExtractCanonicalTurns(sdktranslator.FormatOpenAI, payload)
+		if len(turns) != 1 {
+			t.Fatalf("unexpected turn count %d: %#v", len(turns), turns)
+		}
+		return FastTurnFingerprint(turns[0])
+	}
+	baseFP := fingerprint(wrap(""))
+	for _, tc := range []struct {
+		name  string
+		extra string
+	}{
+		{name: "camelCase thoughtSignature", extra: `,"thoughtSignature":"sig-abc-123"`},
+		{name: "snake_case thought_signature", extra: `,"thought_signature":"sig-xyz-456"`},
+		{name: "extra_content thoughtSignature", extra: `,"extra_content":{"thoughtSignature":"sig-extra-0"}`},
+		{name: "extra_content google thoughtSignature", extra: `,"extra_content":{"google":{"thoughtSignature":"sig-extra-1"}}`},
+		{name: "extra_content google thought_signature", extra: `,"extra_content":{"google":{"thought_signature":"sig-extra-2"}}`},
+		{name: "duplicate thoughtSignature keys", extra: `,"thoughtSignature":"sig-dup-1","thoughtSignature":"sig-dup-2","thought_signature":"sig-dup-3"`},
+	} {
+		if got := fingerprint(wrap(tc.extra)); got != baseFP {
+			t.Fatalf("%s: fingerprint = %s, want %s", tc.name, got, baseFP)
+		}
+	}
+
+	// Large (>16 KiB) tool call parts also strip volatile signature metadata before sampling/hashing.
+	largeArgs := strings.Repeat("x", 20*1024)
+	largeUnsigned := []byte(fmt.Sprintf(`{"messages":[{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"write_file","arguments":%q}}]}]}`, largeArgs))
+	largeSigned := []byte(fmt.Sprintf(`{"messages":[{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"write_file","arguments":%q},"thoughtSignature":"volatile-large-sig"}]}]}`, largeArgs))
+	if fingerprint(largeUnsigned) != fingerprint(largeSigned) {
+		t.Fatalf("large tool call fingerprint changed with thoughtSignature")
+	}
+
+	// Non-signature metadata under extra_content.google is preserved while signatures are stripped.
+	metaFP := fingerprint(wrap(`,"extra_content":{"google":{"trace_id":"keep-me"}}`))
+	if got := fingerprint(wrap(`,"extra_content":{"google":{"thought_signature":"drop-me","trace_id":"keep-me"}}`)); got != metaFP {
+		t.Fatalf("extra_content non-signature metadata + signature mismatch: got %s, want %s", got, metaFP)
+	}
+	if metaFP == baseFP {
+		t.Fatalf("non-signature extra_content metadata was unexpectedly stripped")
+	}
+}
+
+func TestFastTurnFingerprintLargeSystemPromptVariableLengthTimestamp(t *testing.T) {
+	t.Parallel()
+
+	base := strings.Repeat("System prompt instructions for large context payload. ", 400) // > 16 KiB
+
+	// Tail timestamps with different byte lengths ("Z" vs ".123456Z" vs ".123456+08:00").
+	promptTail1 := base + "\nTimestamp: 2026-08-28T12:00:00Z\n"
+	promptTail2 := base + "\nTimestamp: 2026-08-28T12:00:00.123456Z\n"
+	promptTail3 := base + "\nTimestamp: 2026-08-28T12:00:00.123456+08:00\n"
+
+	for _, tc := range []struct {
+		name   string
+		format sdktranslator.Format
+		wrap   func(string) []byte
+	}{
+		{
+			name:   "openai",
+			format: sdktranslator.FormatOpenAI,
+			wrap: func(s string) []byte {
+				return []byte(fmt.Sprintf(`{"messages":[{"role":"system","content":%q},{"role":"user","content":"hello"}]}`, s))
+			},
+		},
+		{
+			name:   "claude",
+			format: sdktranslator.FormatClaude,
+			wrap: func(s string) []byte {
+				return []byte(fmt.Sprintf(`{"system":%q,"messages":[{"role":"user","content":"hello"}]}`, s))
+			},
+		},
+	} {
+		t1 := ExtractCanonicalTurns(tc.format, tc.wrap(promptTail1))
+		t2 := ExtractCanonicalTurns(tc.format, tc.wrap(promptTail2))
+		t3 := ExtractCanonicalTurns(tc.format, tc.wrap(promptTail3))
+		if len(t1) != 2 || len(t2) != 2 || len(t3) != 2 {
+			t.Fatalf("%s: unexpected turn counts: %d %d %d", tc.name, len(t1), len(t2), len(t3))
+		}
+		if !t1[0].Parts[0].Sampled || !t2[0].Parts[0].Sampled || !t3[0].Parts[0].Sampled {
+			t.Fatalf("%s: expected large system prompts to be sampled", tc.name)
+		}
+		if t1[0].Parts[0].OriginalSize != t2[0].Parts[0].OriginalSize || t1[0].Parts[0].OriginalSize != t3[0].Parts[0].OriginalSize {
+			t.Fatalf("%s: normalized OriginalSize differed across variable-length timestamps: %d vs %d vs %d",
+				tc.name, t1[0].Parts[0].OriginalSize, t2[0].Parts[0].OriginalSize, t3[0].Parts[0].OriginalSize)
+		}
+		fp1 := FastTurnFingerprint(t1[0])
+		fp2 := FastTurnFingerprint(t2[0])
+		fp3 := FastTurnFingerprint(t3[0])
+		if fp1 != fp2 || fp1 != fp3 {
+			t.Fatalf("%s: large system prompt fingerprints differed across variable-length tail timestamps:\nfp1=%s (size=%d)\nfp2=%s (size=%d)\nfp3=%s (size=%d)",
+				tc.name, fp1, t1[0].Parts[0].OriginalSize, fp2, t2[0].Parts[0].OriginalSize, fp3, t3[0].Parts[0].OriginalSize)
+		}
+	}
+
+	// Head timestamps with different byte lengths should not shift sparseSample offsets either.
+	promptHead1 := "Timestamp: 2026-08-28T12:00:00Z\n" + base
+	promptHead2 := "Timestamp: 2026-08-28T12:00:00.987654321+08:00\n" + base
+	h1 := ExtractCanonicalTurns(sdktranslator.FormatOpenAI, []byte(fmt.Sprintf(`{"messages":[{"role":"system","content":%q}]}`, promptHead1)))
+	h2 := ExtractCanonicalTurns(sdktranslator.FormatOpenAI, []byte(fmt.Sprintf(`{"messages":[{"role":"system","content":%q}]}`, promptHead2)))
+	if FastTurnFingerprint(h1[0]) != FastTurnFingerprint(h2[0]) {
+		t.Fatalf("large system prompt fingerprints differed across variable-length head timestamps: size1=%d size2=%d",
+			h1[0].Parts[0].OriginalSize, h2[0].Parts[0].OriginalSize)
+	}
+
+	// Distinct normalized lengths with identical sparse samples (e.g. 20 KiB vs 24 KiB of 'A') must stay distinguishable.
+	sys20K := ExtractCanonicalTurns(sdktranslator.FormatOpenAI, []byte(fmt.Sprintf(`{"messages":[{"role":"system","content":%q}]}`, strings.Repeat("A", 20*1024))))
+	sys24K := ExtractCanonicalTurns(sdktranslator.FormatOpenAI, []byte(fmt.Sprintf(`{"messages":[{"role":"system","content":%q}]}`, strings.Repeat("A", 24*1024))))
+	if sys20K[0].Parts[0].Value != sys24K[0].Parts[0].Value {
+		t.Fatalf("expected identical sparse samples for repeated-char system prompts")
+	}
+	if FastTurnFingerprint(sys20K[0]) == FastTurnFingerprint(sys24K[0]) {
+		t.Fatalf("distinct normalized system prompt lengths collided in FastTurnFingerprint")
+	}
+	if EnvironmentDigest(sys20K) == EnvironmentDigest(sys24K) {
+		t.Fatalf("distinct normalized system prompt lengths collided in EnvironmentDigest")
+	}
+}
+
 func turnsFromTexts(values ...string) []CanonicalTurn {
 	turns := make([]CanonicalTurn, 0, len(values))
 	for _, value := range values {

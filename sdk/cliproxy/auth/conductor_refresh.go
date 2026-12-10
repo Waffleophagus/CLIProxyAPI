@@ -172,7 +172,7 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 	if a == nil || m.codexAutoRefreshUnavailable(a, now) {
 		return false
 	}
-	if hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) {
+	if hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) || hasClaudeAccountOnHoldDisabled(a) {
 		return false
 	}
 	if !a.NextRefreshAfter.IsZero() && now.Before(a.NextRefreshAfter) {
@@ -389,7 +389,7 @@ func lookupMetadataTime(meta map[string]any, keys ...string) (time.Time, bool) {
 func (m *Manager) markRefreshPending(loop *authAutoRefreshLoop, id string, registrationEpoch uint64, now time.Time) *authRefreshJob {
 	m.mu.Lock()
 	auth := m.auths[id]
-	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) {
+	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || hasClaudeAccountOnHoldDisabled(auth) {
 		m.mu.Unlock()
 		return nil
 	}
@@ -878,16 +878,20 @@ func (m *Manager) markRejectedAccessToken(id, failedAccessToken string) {
 	}
 	releaseMutation := m.lockAuthMutation(id)
 	defer releaseMutation()
+	var schedulerSnapshot *Auth
 	m.mu.Lock()
 	if current := m.auths[id]; current != nil && recordRejectedTokenOnAuth(current, failedAccessToken) {
 		current.Generation++
 		current.UpdatedAt = time.Now()
 		m.auths[id] = current
 		if m.scheduler != nil {
-			m.scheduler.upsertAuth(current.Clone())
+			schedulerSnapshot = current.Clone()
 		}
 	}
 	m.mu.Unlock()
+	if schedulerSnapshot != nil {
+		m.scheduler.upsertAuth(schedulerSnapshot)
+	}
 }
 
 func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAccessToken string, registrationEpoch uint64) (*Auth, error) {
@@ -936,6 +940,9 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	if hasDisabledInvalidGrantFailure(auth) && !forceRefresh {
 		return nil, errors.New("auth is disabled with invalid grant")
 	}
+	if hasClaudeAccountOnHoldDisabled(auth) && !forceRefresh {
+		return nil, errors.New("auth is disabled due to account_on_hold")
+	}
 	if hasUnauthorizedAuthFailure(auth) && !forceRefresh {
 		return nil, errors.New("auth is unauthorized")
 	}
@@ -958,6 +965,7 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 			backoff = refreshCheckInterval
 		}
 		retryAfter := now.Add(backoff)
+		var schedulerSnapshot *Auth
 		m.mu.Lock()
 		if current := m.auths[id]; current != nil {
 			// A pending auto-refresh job marker is cleared when the job finishes;
@@ -969,10 +977,13 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 			}
 			m.auths[id] = current
 			if m.scheduler != nil {
-				m.scheduler.upsertAuth(current.Clone())
+				schedulerSnapshot = current.Clone()
 			}
 		}
 		m.mu.Unlock()
+		if schedulerSnapshot != nil {
+			m.scheduler.upsertAuth(schedulerSnapshot)
+		}
 		m.queueRefreshReschedule(id)
 		return nil, err
 	}
@@ -983,17 +994,22 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 		shouldReschedule := false
 		isDisabled := false
 		shouldUnschedule := false
+		accountOnHold := false
+		var schedulerSnapshot *Auth
 		m.mu.Lock()
 		if current := m.auths[id]; current != nil {
 			if base != nil && current.RegistrationEpoch != base.RegistrationEpoch {
 				m.mu.Unlock()
 				return nil, err
 			}
-			if hasUnauthorizedAuthFailure(current) && !forceRefresh {
+			accountOnHold = isClaudeAccountOnHoldRefreshError(current, err)
+			// An account hold disables the credential even when it was already
+			// marked terminally unauthorized; never let those paths bypass it.
+			if hasUnauthorizedAuthFailure(current) && !forceRefresh && !accountOnHold {
 				m.mu.Unlock()
 				return nil, err
 			}
-			wasTerminalUnauthorized := hasUnauthorizedAuthFailure(current)
+			wasTerminalUnauthorized := hasUnauthorizedAuthFailure(current) && !accountOnHold
 			if wasTerminalUnauthorized {
 				current.Generation++
 				current.UpdatedAt = now
@@ -1007,9 +1023,12 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 				}
 				m.auths[id] = current
 				if m.scheduler != nil {
-					m.scheduler.upsertAuth(current.Clone())
+					schedulerSnapshot = current.Clone()
 				}
 				m.mu.Unlock()
+				if schedulerSnapshot != nil {
+					m.scheduler.upsertAuth(schedulerSnapshot)
+				}
 				m.queueRefreshUnschedule(id)
 				return nil, err
 			}
@@ -1022,7 +1041,21 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 			// failedAccessToken is set only when upstream rejected this exact access
 			// token. Its expiry time no longer proves it is usable.
 			accessTokenRejected := failedAccessToken != "" && authAccessToken(current) == failedAccessToken
-			if isDisabled && invalidGrant {
+			if accountOnHold {
+				// Anthropic put the account on hold: refreshing again cannot recover
+				// it, so disable the credential durably instead of retrying forever.
+				current.LastError = &Error{Code: claudeAccountOnHoldCode, Message: current.LastError.Message, HTTPStatus: http.StatusBadRequest}
+				current.StatusMessage = claudeAccountOnHoldCode
+				current.Status = StatusDisabled
+				current.Disabled = true
+				current.Unavailable = true
+				current.NextRefreshAfter = time.Time{}
+				current.NextRetryAfter = time.Time{}
+				current.RefreshFailures = 0
+				persistClaudeAccountOnHoldMetadata(current)
+				shouldUnschedule = true
+				log.Warnf("credential refresh failed for %s (%s): account_on_hold; disabling restricted credential", current.Provider, current.ID)
+			} else if isDisabled && invalidGrant {
 				current.Unavailable = true
 				current.Status = StatusDisabled
 				current.NextRefreshAfter = time.Time{}
@@ -1089,10 +1122,18 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 			}
 			m.auths[id] = current
 			if m.scheduler != nil {
-				m.scheduler.upsertAuth(current.Clone())
+				schedulerSnapshot = current.Clone()
 			}
 		}
 		m.mu.Unlock()
+		if schedulerSnapshot != nil {
+			m.scheduler.upsertAuth(schedulerSnapshot)
+		}
+		if accountOnHold {
+			m.persistRefreshedClaudeAccountOnHold(ctx, id, base)
+			m.applyDisabledModelProjections(id)
+			m.invalidateSessionAffinity(id)
+		}
 		if shouldReschedule {
 			m.queueRefreshReschedule(id)
 		} else if shouldUnschedule {
@@ -1195,7 +1236,7 @@ func (m *Manager) ForceRefreshAll(ctx context.Context) []ForceRefreshResult {
 	m.mu.RLock()
 	ids := make([]string, 0, len(m.auths))
 	for id, auth := range m.auths {
-		if auth != nil && !auth.Disabled && (authHasRefreshCredential(auth) || auth.Runtime != nil) {
+		if auth != nil && !auth.Disabled && auth.Status != StatusDisabled && (authHasRefreshCredential(auth) || auth.Runtime != nil) {
 			ids = append(ids, id)
 		}
 	}

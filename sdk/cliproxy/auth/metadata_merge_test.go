@@ -1,8 +1,10 @@
 package auth
 
 import (
+	"net/http"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestMergeExistingAuthMetadataPreservesDisabledState(t *testing.T) {
@@ -521,5 +523,101 @@ func TestMergeRefreshedAndExistingAuthMetadataPreservesSIWC(t *testing.T) {
 	}
 	if mergedSIWC["client_id"] != "oaiapp_1" || mergedSIWC["device_id"] != "e61bbe28-07ef-466d-8e5d-a344f94ab305" {
 		t.Fatalf("merged siwc lost client_id or device_id: %#v", mergedSIWC)
+	}
+}
+
+func TestMergeExistingAuthMetadataClaudeDoesNotRestoreStalePlanTier(t *testing.T) {
+	target := &Auth{
+		Provider: "claude",
+		Metadata: map[string]any{
+			"email":        "user@example.com",
+			"access_token": "new-tok",
+		},
+	}
+	MergeExistingAuthMetadata(target, map[string]any{
+		"organization_type": "claude_max",
+		"rate_limit_tier":   "default_claude_max_20x",
+		"priority":          5,
+		"note":              "keep-note",
+		"prefix":            "team",
+	})
+
+	if _, exists := target.Metadata["organization_type"]; exists {
+		t.Fatalf("expected stale organization_type to be skipped on Claude relogin, got %#v", target.Metadata["organization_type"])
+	}
+	if _, exists := target.Metadata["rate_limit_tier"]; exists {
+		t.Fatalf("expected stale rate_limit_tier to be skipped on Claude relogin, got %#v", target.Metadata["rate_limit_tier"])
+	}
+	if target.Metadata["priority"] != 5 || target.Metadata["note"] != "keep-note" || target.Metadata["prefix"] != "team" {
+		t.Fatalf("expected operator metadata preserved, got %#v", target.Metadata)
+	}
+}
+
+func TestMergeRefreshedAuthClonesUpdatedModelState_Issue8711(t *testing.T) {
+	future := time.Now().Add(5 * time.Minute)
+	base := &Auth{
+		ID:          "auth-modelstate-clone-8711",
+		Status:      StatusActive,
+		ModelStates: map[string]*ModelState{},
+	}
+	current := base.Clone()
+	updState := &ModelState{
+		Status:         StatusError,
+		Unavailable:    true,
+		StatusMessage:  "rate limited",
+		NextRetryAfter: future,
+		LastError:      &Error{HTTPStatus: http.StatusTooManyRequests, Code: "rate_limit", Message: "429"},
+		Quota: QuotaState{
+			Exceeded:      true,
+			Reason:        "quota",
+			NextRecoverAt: future,
+		},
+	}
+	updated := base.Clone()
+	updated.ModelStates = map[string]*ModelState{
+		"gpt-5":     updState,
+		"nil-model": nil,
+	}
+
+	merged := MergeRefreshedAuth(base, current, updated)
+	if merged == nil {
+		t.Fatal("MergeRefreshedAuth returned nil")
+	}
+	mergedState := merged.ModelStates["gpt-5"]
+	if mergedState == nil {
+		t.Fatal("expected merged.ModelStates[gpt-5] to be populated")
+	}
+	if mergedState == updState {
+		t.Fatal("merged.ModelStates[gpt-5] aliases caller-owned updState pointer")
+	}
+
+	// Mutating caller-owned updated state must not affect merged state.
+	updState.Unavailable = false
+	updState.Status = StatusActive
+	updState.StatusMessage = "mutated"
+	updState.LastError.Message = "mutated-error"
+
+	if !mergedState.Unavailable || mergedState.Status != StatusError || mergedState.StatusMessage != "rate limited" {
+		t.Fatalf("mergedState mutated through aliased pointer: %+v", mergedState)
+	}
+	if mergedState.LastError == nil || mergedState.LastError.Message != "429" {
+		t.Fatalf("mergedState.LastError mutated through aliased pointer: %+v", mergedState.LastError)
+	}
+}
+
+func TestMergeRefreshedAuthClonesConcurrentLastError_Issue8711(t *testing.T) {
+	base := &Auth{ID: "auth-lasterror-clone-8711", Status: StatusActive}
+	current := base.Clone()
+	current.Status = StatusError
+	current.Unavailable = true
+	current.LastError = &Error{HTTPStatus: http.StatusServiceUnavailable, Code: "unavailable", Message: "503"}
+	updated := base.Clone()
+
+	merged := MergeRefreshedAuth(base, current, updated)
+	if merged == nil || merged.LastError == nil || merged.LastError.Message != "503" {
+		t.Fatalf("merged.LastError = %+v, want concurrent 503 preserved", merged)
+	}
+	if merged.LastError == current.LastError {
+		t.Fatal("merged.LastError aliases current.LastError pointer")
 	}
 }

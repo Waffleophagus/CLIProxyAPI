@@ -220,6 +220,9 @@ type Manager struct {
 	// authLoadGate allows concurrent credential transactions, but excludes whole-store reloads.
 	// Mutations acquire one permit; Load acquires all permits before reading the store.
 	authLoadGate *semaphore.Weighted
+	// beforeApplyRegistryProjectionsHook lets tests deterministically interleave
+	// registry updates or credential replacement right before projection commit.
+	beforeApplyRegistryProjectionsHook func(authID string, regEpoch uint64, retry int)
 }
 
 // NewManager constructs a manager with optional custom selector and hook.

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
@@ -369,6 +370,7 @@ func (h *Handler) GetAuthFileModels(c *gin.Context) {
 // List auth files from disk when the auth manager is unavailable.
 func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagination) {
 	observedAt := time.Now().UTC()
+	isV8 := c.GetBool(ConfigV8ContextKey)
 	nameFilter := strings.TrimSpace(c.Query("name"))
 	authIndexFilter := strings.TrimSpace(c.Query("auth_index"))
 	entries, err := os.ReadDir(h.cfg.AuthDir)
@@ -459,6 +461,19 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 			}
 			if requestRetry, okRetry := authFileRequestRetryFromJSON(data); okRetry {
 				fileData["request_retry"] = requestRetry
+			}
+			// Expose optional Claude plan metadata on the maintained v8 surface only.
+			if isV8 && strings.EqualFold(strings.TrimSpace(typeValue), "claude") {
+				if orgType := gjson.GetBytes(data, "organization_type"); orgType.Type == gjson.String {
+					if trimmed := strings.TrimSpace(orgType.String()); trimmed != "" {
+						fileData["organization_type"] = trimmed
+					}
+				}
+				if rateLimitTier := gjson.GetBytes(data, "rate_limit_tier"); rateLimitTier.Type == gjson.String {
+					if trimmed := strings.TrimSpace(rateLimitTier.String()); trimmed != "" {
+						fileData["rate_limit_tier"] = trimmed
+					}
+				}
 			}
 		}
 
@@ -654,6 +669,9 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		name = auth.ID
 	}
 	unavailable, status, statusMessage, nextRetryAfter := reconcileAuthFileCooldownState(auth, time.Now().UTC())
+	if statusMessage == "" && coreauth.HasClaudeAccountOnHoldDisabled(auth) {
+		statusMessage = coreauth.ClaudeAccountOnHoldErrorCode
+	}
 	entry := gin.H{
 		"id":             auth.ID,
 		"auth_index":     auth.Index,
@@ -773,6 +791,17 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 	}
 	if requestRetry, ok := auth.RequestRetryOverride(); ok {
 		entry["request_retry"] = requestRetry
+	}
+	if quota.v8 {
+		// Optional Claude OAuth plan tier metadata captured from Anthropic's profile response.
+		if orgType, rateLimitTier := authClaudePlanMetadata(auth); orgType != "" || rateLimitTier != "" {
+			if orgType != "" {
+				entry["organization_type"] = orgType
+			}
+			if rateLimitTier != "" {
+				entry["rate_limit_tier"] = rateLimitTier
+			}
+		}
 	}
 	if quota.v8 && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
 		entry["siwc_bind_supported"] = siwcBindEligible(auth)
@@ -905,6 +934,34 @@ func authProjectID(auth *coreauth.Auth) string {
 		}
 	}
 	return ""
+}
+
+func authClaudePlanMetadata(auth *coreauth.Auth) (string, string) {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+		return "", ""
+	}
+	orgType := strings.TrimSpace(claude.ReadMetadataString(&auth.Metadata, "organization_type"))
+	if orgType == "" {
+		orgType = strings.TrimSpace(authAttribute(auth, "organization_type"))
+	}
+	rateLimitTier := strings.TrimSpace(claude.ReadMetadataString(&auth.Metadata, "rate_limit_tier"))
+	if rateLimitTier == "" {
+		rateLimitTier = strings.TrimSpace(authAttribute(auth, "rate_limit_tier"))
+	}
+	// Only fall back to ClaudeTokenStorage when Metadata is nil; when Metadata is
+	// present, missing keys indicate upstream omitted them and must not resurrect
+	// stale plan fields from an older storage snapshot.
+	if auth.Metadata == nil {
+		if storage, ok := auth.Storage.(*claude.ClaudeTokenStorage); ok && storage != nil {
+			if orgType == "" {
+				orgType = strings.TrimSpace(storage.OrganizationType)
+			}
+			if rateLimitTier == "" {
+				rateLimitTier = strings.TrimSpace(storage.RateLimitTier)
+			}
+		}
+	}
+	return orgType, rateLimitTier
 }
 
 func extractCodexIDTokenClaims(auth *coreauth.Auth) gin.H {

@@ -1171,7 +1171,8 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	fallbackAuths := highestPriorityAuths(available)
 
 	modelKey := canonicalModelKey(model)
-	cacheKey := provider + "::" + primaryID + "::" + modelKey
+	affinityProvider := canonicalSchedulingProvider(provider)
+	cacheKey := affinityProvider + "::" + primaryID + "::" + modelKey
 	isFork := false
 	if opts.Metadata != nil {
 		if forkFlag, ok := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool); ok && forkFlag {
@@ -1181,7 +1182,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	isSubagent := !isFork && isSubagentSession(primaryID, fallbackID)
 	fallbackKey := ""
 	if fallbackID != "" && fallbackID != primaryID {
-		fallbackKey = provider + "::" + fallbackID + "::" + modelKey
+		fallbackKey = affinityProvider + "::" + fallbackID + "::" + modelKey
 	}
 	bind := func(authID string, recordSelection bool) {
 		keys := []string{cacheKey}
@@ -1374,7 +1375,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 			}
 			return auth, true, nil
 		}
-		if !match.IsFork && s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, match.AuthID, now) {
+		if !match.IsFork && match.AuthID != "" && s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, match.AuthID, now) {
 			preservedAuthID = match.AuthID
 		}
 	}
@@ -1442,7 +1443,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 }
 
 func canonicalLCPProvider(provider string) string {
-	provider = strings.ToLower(strings.TrimSpace(provider))
+	provider = canonicalSchedulingProvider(provider)
 	switch provider {
 	case "codex", "openai":
 		return "openai"
@@ -1567,7 +1568,7 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 	if s == nil || s.cache == nil {
 		return "", "unsupported"
 	}
-	provider = strings.TrimSpace(provider)
+	provider = canonicalSchedulingProvider(provider)
 	model = strings.TrimSpace(model)
 	sessionID = strings.TrimSpace(sessionID)
 	if provider == "" || model == "" || sessionID == "" {
@@ -1719,7 +1720,7 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 						isFork, _ := res.Options.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
 						if !isFork {
 							if lcpSessionID := sessionMetadataString(res.Options.Metadata, cliproxyexecutor.LCPAffinitySessionIDMetadataKey); lcpSessionID != "" {
-								s.matcher.RemoveSessionBefore(namespace, lcpSessionID, res.AuthID, generation)
+								s.matcher.UnbindSessionBefore(namespace, lcpSessionID, res.AuthID, generation)
 							}
 						}
 					}
@@ -1750,11 +1751,12 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 		fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
 	}
 
-	cacheKey := ns + "::" + primaryID + "::" + nsModel
+	affinityProvider := canonicalSchedulingProvider(ns)
+	cacheKey := affinityProvider + "::" + primaryID + "::" + nsModel
 	isFork, _ := res.Options.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
 	var fallbackKey string
 	if fallbackID != "" && fallbackID != primaryID && !isSubagentSession(primaryID, fallbackID) && !isFork {
-		fallbackKey = ns + "::" + fallbackID + "::" + nsModel
+		fallbackKey = affinityProvider + "::" + fallbackID + "::" + nsModel
 	}
 	if res.Success {
 		s.cache.Touch(cacheKey, res.AuthID)
@@ -1831,6 +1833,12 @@ func CanonicalSessionID(headers http.Header, payload []byte, metadata map[string
 func ExtractSessionID(headers http.Header, payload []byte, metadata map[string]any) string {
 	primary, _ := extractSessionIDs(headers, payload, metadata)
 	return primary
+}
+
+// ExtractSessionIDs returns both the primary and fallback session identifiers
+// extracted from headers, payload, and metadata.
+func ExtractSessionIDs(headers http.Header, payload []byte, metadata map[string]any) (string, string) {
+	return extractSessionIDs(headers, payload, metadata)
 }
 
 func extractConversationAlias(payload []byte) string {

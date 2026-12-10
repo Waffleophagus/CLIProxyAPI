@@ -1608,3 +1608,132 @@ func TestSessionAffinitySelectorLookupAffinityProviderAlias(t *testing.T) {
 		t.Fatalf("LookupAffinity(claude) = (%q, %q), want (auth-gemini-1, bound)", boundAuthGoogle, statusGoogle)
 	}
 }
+
+func TestSessionAffinitySelector_LCPCompactionRetryPreservesSessionID(t *testing.T) {
+	t.Parallel()
+
+	makePayload := func(sys string, texts ...string) []byte {
+		var b strings.Builder
+		b.WriteString(`{"messages":[{"role":"system","content":"`)
+		b.WriteString(sys)
+		b.WriteString(`"}`)
+		for i, txt := range texts {
+			role := "user"
+			if i%2 == 1 {
+				role = "assistant"
+			}
+			b.WriteString(`,{"role":"`)
+			b.WriteString(role)
+			b.WriteString(`","content":"`)
+			b.WriteString(txt)
+			b.WriteString(`"}`)
+		}
+		b.WriteString("]}")
+		return []byte(b.String())
+	}
+	newOpts := func(caller string, payload []byte) cliproxyexecutor.Options {
+		return cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAI,
+			OriginalRequest: payload,
+			Metadata: map[string]any{
+				cliproxyexecutor.CallerScopeMetadataKey: caller,
+			},
+		}
+	}
+
+	const (
+		provider = "openai"
+		model    = "model"
+		sys      = "stable-system-prompt"
+		caller   = "caller-compaction-retry"
+	)
+	parentPayload := makePayload(sys, "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8")
+	comp1Payload := makePayload(sys, "summary-p1-p3", "p4", "p5", "p6", "p7", "p8", "c1")
+	comp2Payload := makePayload(sys, "summary-p1-p3", "p4", "p5", "p6", "p7", "p8", "c1", "c2", "c3")
+	comp3Payload := makePayload(sys, "summary-p1-p3", "p4", "p5", "p6", "p7", "p8", "c1", "c2", "c3", "c4", "c5")
+	comp4Payload := makePayload(sys, "summary-p1-p3", "p4", "p5", "p6", "p7", "p8", "c1", "c2", "c3", "c4", "c5", "c6", "c7")
+
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		TTL:      time.Hour,
+	})
+	defer selector.Stop()
+
+	ctx := context.Background()
+	auth1 := &Auth{ID: "single-1", Provider: provider, Status: StatusActive}
+	auths := []*Auth{auth1}
+
+	pOpts := newOpts(caller, parentPayload)
+	picked, err := selector.Pick(ctx, provider, model, pOpts, auths)
+	if err != nil || picked == nil || picked.ID != auth1.ID {
+		t.Fatalf("parent Pick = (%v, %v), want %q", picked, err, auth1.ID)
+	}
+	parentSessionID, _ := pOpts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string)
+	selector.OnResult(Result{AuthID: auth1.ID, Provider: provider, Model: model, Success: true, Options: pOpts})
+
+	c1Opts := newOpts(caller, comp1Payload)
+	if _, err = selector.Pick(ctx, provider, model, c1Opts, auths); err != nil {
+		t.Fatalf("comp1 Pick error = %v", err)
+	}
+	compSessionID, _ := c1Opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string)
+	if compSessionID == "" || compSessionID == parentSessionID {
+		t.Fatalf("comp1 sessionID = %q (parent=%q), want distinct non-empty compaction ID", compSessionID, parentSessionID)
+	}
+	if gotParent, _ := c1Opts.Metadata[cliproxyexecutor.ParentSessionIDMetadataKey].(string); gotParent != parentSessionID {
+		t.Fatalf("comp1 parent = %q, want %q", gotParent, parentSessionID)
+	}
+	selector.OnResult(Result{AuthID: auth1.ID, Provider: provider, Model: model, Success: true, Options: c1Opts})
+
+	c2Opts := newOpts(caller, comp2Payload)
+	if _, err = selector.Pick(ctx, provider, model, c2Opts, auths); err != nil {
+		t.Fatalf("comp2 Pick error = %v", err)
+	}
+	if got, _ := c2Opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string); got != compSessionID {
+		t.Fatalf("comp2 sessionID = %q, want %q", got, compSessionID)
+	}
+	selector.OnResult(Result{AuthID: auth1.ID, Provider: provider, Model: model, Success: true, Options: c2Opts})
+
+	// comp3 fails with 429 twice, then succeeds; the compaction session ID must not drift.
+	for attempt := 1; attempt <= 3; attempt++ {
+		attemptOpts := newOpts(caller, comp3Payload)
+		picked, err = selector.Pick(ctx, provider, model, attemptOpts, auths)
+		if err != nil || picked == nil || picked.ID != auth1.ID {
+			t.Fatalf("comp3 attempt %d Pick = (%v, %v), want %q", attempt, picked, err, auth1.ID)
+		}
+		if got, _ := attemptOpts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string); got != compSessionID {
+			t.Fatalf("comp3 attempt %d sessionID drifted: got %q, want %q", attempt, got, compSessionID)
+		}
+		if gotParent, _ := attemptOpts.Metadata[cliproxyexecutor.ParentSessionIDMetadataKey].(string); gotParent != parentSessionID {
+			t.Fatalf("comp3 attempt %d parent = %q, want %q", attempt, gotParent, parentSessionID)
+		}
+		if isComp, _ := attemptOpts.Metadata[cliproxyexecutor.IsCompactionMetadataKey].(bool); !isComp {
+			t.Fatalf("comp3 attempt %d lost IsCompaction metadata", attempt)
+		}
+		if attempt == 3 {
+			selector.OnResult(Result{AuthID: auth1.ID, Provider: provider, Model: model, Success: true, Options: attemptOpts})
+			break
+		}
+		selector.OnResult(Result{
+			AuthID:   auth1.ID,
+			Provider: provider,
+			Model:    model,
+			Success:  false,
+			Error:    &Error{HTTPStatus: http.StatusTooManyRequests, Message: "rate_limit_exceeded"},
+			Options:  attemptOpts,
+		})
+		if authIDs, _, okLookup := selector.matcher.LookupSession(compSessionID); okLookup {
+			t.Fatalf("comp3 attempt %d OnResult(429) did not unbind route: %v", attempt, authIDs)
+		}
+	}
+
+	c4Opts := newOpts(caller, comp4Payload)
+	if _, err = selector.Pick(ctx, provider, model, c4Opts, auths); err != nil {
+		t.Fatalf("comp4 Pick error = %v", err)
+	}
+	if got, _ := c4Opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string); got != compSessionID {
+		t.Fatalf("comp4 sessionID = %q, want %q", got, compSessionID)
+	}
+	if gotParent, _ := c4Opts.Metadata[cliproxyexecutor.ParentSessionIDMetadataKey].(string); gotParent != parentSessionID {
+		t.Fatalf("comp4 parent = %q, want %q", gotParent, parentSessionID)
+	}
+}

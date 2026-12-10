@@ -64,6 +64,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.DisableClaudeCloakMode != newCfg.DisableClaudeCloakMode {
 		changes = append(changes, fmt.Sprintf("disable-claude-cloak-mode: %t -> %t", oldCfg.DisableClaudeCloakMode, newCfg.DisableClaudeCloakMode))
 	}
+	if strings.TrimSpace(oldCfg.Claude.Cloak.CacheTTL) != strings.TrimSpace(newCfg.Claude.Cloak.CacheTTL) {
+		changes = append(changes, fmt.Sprintf("claude.cloak.cache-ttl: %s -> %s", displayOptionalValue(oldCfg.Claude.Cloak.CacheTTL), displayOptionalValue(newCfg.Claude.Cloak.CacheTTL)))
+	}
 	if oldCfg.ClaudeCode.DisableCloakingModelList != newCfg.ClaudeCode.DisableCloakingModelList {
 		changes = append(changes, fmt.Sprintf("claude-code.disable-cloaking-model-list: %t -> %t", oldCfg.ClaudeCode.DisableCloakingModelList, newCfg.ClaudeCode.DisableCloakingModelList))
 	}
@@ -223,6 +226,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 				}
 				if len(o.Cloak.SensitiveWords) != len(n.Cloak.SensitiveWords) {
 					changes = append(changes, fmt.Sprintf("claude[%d].cloak.sensitive-words: %d -> %d", i, len(o.Cloak.SensitiveWords), len(n.Cloak.SensitiveWords)))
+				}
+				if strings.TrimSpace(o.Cloak.CacheTTL) != strings.TrimSpace(n.Cloak.CacheTTL) {
+					changes = append(changes, fmt.Sprintf("claude[%d].cloak.cache-ttl: %s -> %s", i, displayOptionalValue(o.Cloak.CacheTTL), displayOptionalValue(n.Cloak.CacheTTL)))
 				}
 			}
 		}

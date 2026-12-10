@@ -364,10 +364,25 @@ func (m *Manager) PersistMetadataEntry(ctx context.Context, id string, expectedE
 		return false, false
 	}
 	mergeAuthSaveDelta(updated, existingBeforeSave, current, false)
-	if current.Generation > updated.Generation {
-		updated.Generation = current.Generation
-	}
+	preserveManagerOwnedRuntimeState(updated, current)
 	m.auths[id] = updated.Clone()
 	m.mu.Unlock()
 	return true, false
+}
+
+// preserveManagerOwnedRuntimeState copies live manager-owned runtime fields
+// skipped by mergeAuthSaveDelta from current onto target so metadata-only
+// saves never roll back concurrent credential replacement or token rejection.
+func preserveManagerOwnedRuntimeState(target, current *Auth) {
+	if target == nil || current == nil {
+		return
+	}
+	if current.CredentialVersion > target.CredentialVersion {
+		target.CredentialVersion = current.CredentialVersion
+	}
+	if current.Generation > target.Generation {
+		target.Generation = current.Generation
+	}
+	target.RejectedAccessToken = current.RejectedAccessToken
+	target.RejectedSIWCAccessToken = current.RejectedSIWCAccessToken
 }

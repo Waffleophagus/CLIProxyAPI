@@ -263,6 +263,15 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 				result.CredentialScope = isCredentialScopedError(chunk.Err)
 				applyRequestScopedActionToResult(action, okAction, &result)
 				m.recordExecutionResult(ctx, result, auth)
+				poolProviders := routeProvidersFromContext(ctx)
+				if len(poolProviders) == 0 && strings.TrimSpace(provider) != "" {
+					poolProviders = []string{provider}
+				}
+				poolModel := routeModel
+				if strings.TrimSpace(poolModel) == "" {
+					poolModel = resultModel
+				}
+				chunk.Err = m.AnnotateMidStreamOverloadRetryAfter(ctx, poolProviders, poolModel, opts, auth.ID, chunk.Err)
 			}
 			if !forward {
 				return false
@@ -532,12 +541,16 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 		var preRefreshBootstrapHeaders http.Header
 		buffered, closed, bootstrapErr := readStreamBootstrap(attemptCtx, streamResult.Chunks)
 		bootstrapErr = markUpstreamExecutionAttemptFromContext(attemptCtx, bootstrapErr)
+		// Check client cancellation before bootstrapErr: a canceled bootstrap can
+		// close the stream channel without an error chunk, which must not fall
+		// through to the empty_stream cooldown below.
+		if errCtx := execCtx.Err(); errCtx != nil {
+			abandonAttempt(streamResult)
+			m.recordCanceledUpstreamCooldown(execCtx, auth, provider, resultModel, routeModel, execOpts, bootstrapErr, executionSeq)
+			return nil, errCtx
+		}
 		if bootstrapErr != nil {
 			abandonAttempt(streamResult)
-			if errCtx := execCtx.Err(); errCtx != nil {
-				m.recordCanceledUpstreamCooldown(execCtx, auth, provider, resultModel, routeModel, execOpts, bootstrapErr, executionSeq)
-				return nil, errCtx
-			}
 			alreadyTried := didRefreshOnUnauthorized
 			refreshed, okRefresh := m.tryRefreshAfterUnauthorized(newUpstreamAttemptContext(execCtx), auth, bootstrapErr, alreadyTried)
 			if okRefresh {

@@ -121,6 +121,12 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 		return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), errMsg, errTerminate
 	}
 
+	handleContextDone := func() ([]byte, string, []string, *interfaces.ErrorMessage, error) {
+		cause := context.Cause(c.Request.Context())
+		cancel(cause)
+		return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, cause
+	}
+
 	for {
 		select {
 		case interruptPayload := <-localFrames:
@@ -140,9 +146,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			}
 			return completeResponsesWebsocketLocalInterrupt(writer, wsTimelineLog, cancel, interruptPayload, outputItemsByIndex, outputItemsFallback, pendingToolCallIDs)
 		case <-c.Request.Context().Done():
-			cause := context.Cause(c.Request.Context())
-			cancel(cause)
-			return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, cause
+			return handleContextDone()
 		case errMsg, ok := <-errs:
 			if !ok {
 				errs = nil
@@ -177,6 +181,11 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, websocket.ErrCloseSent
 				}
 				if !completed {
+					// The closed data channel can race the client disconnect; a canceled
+					// request is a client cancel, not a 408 stream-closed failure.
+					if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+						return handleContextDone()
+					}
 					errMsg := &interfaces.ErrorMessage{
 						StatusCode: http.StatusRequestTimeout,
 						Error:      fmt.Errorf("stream closed before response.completed"),
@@ -376,11 +385,13 @@ func responsesWebsocketErrorStatus(errMsg *interfaces.ErrorMessage) int {
 // shouldExposeResponsesUpstreamError reports whether a terminal upstream error
 // must reach the downstream client.
 //
-// Request-shape failures, permanent auth failures, and terminal 429 quota or
-// model-cooldown failures (where credential failover has already exhausted all
-// eligible candidates) are exposed so the client can surface the final error
-// instead of reconnecting in a loop. Transient credential and transport failures
-// stay silent so the client reconnects with a full context resend.
+// Request-shape failures, permanent auth failures, terminal 429 quota or
+// model-cooldown failures, and terminal upstream overload failures
+// (service_unavailable_error / server_is_overloaded, where credential failover
+// has already exhausted all eligible candidates) are exposed so the client can
+// surface the final error and honour retry-after instead of reconnecting in a
+// loop. Other transient credential and transport failures stay silent so the
+// client reconnects with a full context resend.
 func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 	if errMsg == nil {
 		return false
@@ -389,10 +400,103 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 		return true
 	}
 	status := responsesWebsocketErrorStatus(errMsg)
-	if status == http.StatusTooManyRequests || isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) {
+	if status == http.StatusTooManyRequests ||
+		isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) ||
+		isResponsesWebsocketOverloadError(errMsg) {
 		return true
 	}
 	return clienterror.IsRequestFault(status, errMsg.Error)
+}
+
+func responsesWebsocketErrorBody(err error) string {
+	if err == nil {
+		return ""
+	}
+	body := strings.TrimSpace(err.Error())
+	type responseBodyProvider interface {
+		ResponseBody() []byte
+	}
+	var responseBody responseBodyProvider
+	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
+		body = strings.TrimSpace(string(responseBody.ResponseBody()))
+	}
+	return body
+}
+
+func isResponsesWebsocketOverloadJSONBody(body string) bool {
+	if body == "" || !gjson.Valid(body) {
+		return false
+	}
+	for _, path := range []string{"error.type", "type", "response.error.type", "body.error.type"} {
+		if strings.EqualFold(strings.TrimSpace(gjson.Get(body, path).String()), "service_unavailable_error") {
+			return true
+		}
+	}
+	for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
+		if strings.EqualFold(strings.TrimSpace(gjson.Get(body, path).String()), "server_is_overloaded") {
+			return true
+		}
+	}
+	return false
+}
+
+const responsesWebsocketCanonicalOverloadMessage = "Our servers are currently overloaded. Please try again later."
+
+const responsesWebsocketCanonicalOverloadBody = `{"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","code":"server_is_overloaded"}}`
+
+func isResponsesWebsocketAllCoolingOverloadError(err error) bool {
+	if err == nil || !coreauth.HasTrustedRetryDeadline(err) {
+		return false
+	}
+	var authErr *coreauth.Error
+	if !errors.As(err, &authErr) || authErr == nil ||
+		!strings.EqualFold(strings.TrimSpace(authErr.Code), "auth_unavailable") {
+		return false
+	}
+	for cur := errors.Unwrap(err); cur != nil; cur = errors.Unwrap(cur) {
+		if candidate := responsesWebsocketErrorBody(cur); isResponsesWebsocketOverloadJSONBody(candidate) {
+			return true
+		}
+		var innerAuthErr *coreauth.Error
+		if errors.As(cur, &innerAuthErr) && innerAuthErr != nil {
+			if msg := strings.TrimSpace(innerAuthErr.Message); isResponsesWebsocketOverloadJSONBody(msg) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isResponsesWebsocketOverloadError(errMsg *interfaces.ErrorMessage) bool {
+	if errMsg == nil || errMsg.Error == nil {
+		return false
+	}
+	if isResponsesWebsocketOverloadJSONBody(responsesWebsocketErrorBody(errMsg.Error)) {
+		return true
+	}
+	return isResponsesWebsocketAllCoolingOverloadError(errMsg.Error)
+}
+
+func responsesWebsocketOverloadCloseReason(errMsg *interfaces.ErrorMessage, payload []byte) string {
+	if errMsg != nil && isResponsesWebsocketAllCoolingOverloadError(errMsg.Error) {
+		return responsesWebsocketCanonicalOverloadMessage
+	}
+	if len(payload) > 0 && gjson.ValidBytes(payload) {
+		if msg := strings.TrimSpace(gjson.GetBytes(payload, "error.message").String()); msg != "" {
+			return msg
+		}
+	}
+	if errMsg != nil && errMsg.Error != nil {
+		body := responsesWebsocketErrorBody(errMsg.Error)
+		if body != "" && gjson.Valid(body) {
+			for _, path := range []string{"error.message", "response.error.message", "body.error.message", "message"} {
+				if msg := strings.TrimSpace(gjson.Get(body, path).String()); msg != "" {
+					return msg
+				}
+			}
+		}
+	}
+	return "server is overloaded"
 }
 
 func isResponsesWebsocketQuotaOrCooldownError(err error) bool {
@@ -456,16 +560,29 @@ func writeResponsesWebsocketTerminalError(
 		return nil, false, websocket.ErrCloseSent
 	}
 
+	isOverload := isResponsesWebsocketOverloadError(errMsg)
 	if len(payload) == 0 {
 		var errBuild error
 		payload, errBuild = buildResponsesWebsocketErrorPayload(errMsg)
 		if errBuild != nil {
-			_, _ = writer.closeWithoutError()
+			if isOverload {
+				_, _ = writer.closeWithCloseFrame(websocket.CloseTryAgainLater, responsesWebsocketOverloadCloseReason(errMsg, nil))
+			} else {
+				_, _ = writer.closeWithoutError()
+			}
 			return nil, false, errBuild
 		}
+	} else if normalizedPayload, errNorm := normalizeResponsesWebsocketErrorPayload(payload); errNorm == nil {
+		payload = normalizedPayload
 	}
 
-	wrote, errClose := writer.closeWithPayload(payload)
+	var wrote bool
+	var errClose error
+	if isOverload {
+		wrote, errClose = writer.closeWithPayloadAndCloseFrame(payload, websocket.CloseTryAgainLater, responsesWebsocketOverloadCloseReason(errMsg, payload))
+	} else {
+		wrote, errClose = writer.closeWithPayload(payload)
+	}
 	if wrote && wsTimelineLog != nil {
 		wsTimelineLog.Append("response", payload, time.Now())
 	}
@@ -774,6 +891,11 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		errCause = errMsg.Error
 	}
 	body := handlers.BuildErrorResponseBodyWithError(status, errText, errCause)
+	if isResponsesWebsocketAllCoolingOverloadError(errCause) {
+		// Return a canonical sanitized overload error object rather than copying
+		// a raw historical error payload captured from another caller's request.
+		body = []byte(responsesWebsocketCanonicalOverloadBody)
+	}
 	payload := []byte(`{}`)
 	var errSet error
 	payload, errSet = sjson.SetBytes(payload, "type", wsEventTypeError)
@@ -785,34 +907,84 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		return nil, errSet
 	}
 
+	trustedDeadline := false
+	var safeHeaders http.Header
 	if errMsg != nil {
 		headers := []byte(`{}`)
 		hasHeaders := false
-		trustedDeadline := coreauth.HasTrustedRetryDeadline(errMsg.Error)
-		for key, values := range coreauth.SafeResponseHeaders(errMsg.Error) {
-			if len(values) == 0 || strings.TrimSpace(values[0]) == "" {
-				continue
+		seenHeaders := make(map[string]struct{})
+		trustedDeadline = coreauth.HasTrustedRetryDeadline(errMsg.Error)
+		safeHeaders = coreauth.SafeResponseHeaders(errMsg.Error)
+		addHeader := func(key, value string, skipTrustedRetryAfter bool) error {
+			key = strings.TrimSpace(key)
+			value = strings.TrimSpace(value)
+			if key == "" || value == "" {
+				return nil
+			}
+			canonical := http.CanonicalHeaderKey(key)
+			if skipTrustedRetryAfter && trustedDeadline && isResponsesWebsocketRetryAfterHeader(canonical) {
+				return nil
+			}
+			if _, exists := seenHeaders[canonical]; exists {
+				return nil
 			}
 			headerPath := strings.ReplaceAll(strings.ReplaceAll(key, `\\`, `\\\\`), ".", `\\.`)
-			headers, errSet = sjson.SetBytes(headers, headerPath, values[0])
-			if errSet != nil {
+			var errSetHeader error
+			headers, errSetHeader = sjson.SetBytes(headers, headerPath, value)
+			if errSetHeader != nil {
+				return errSetHeader
+			}
+			seenHeaders[canonical] = struct{}{}
+			hasHeaders = true
+			return nil
+		}
+		for key, values := range safeHeaders {
+			if len(values) == 0 {
+				continue
+			}
+			if errSet := addHeader(key, values[0], false); errSet != nil {
 				return nil, errSet
 			}
-			hasHeaders = true
 		}
 		for key, values := range errMsg.Addon {
-			if len(values) == 0 || strings.TrimSpace(values[0]) == "" {
+			if len(values) == 0 {
 				continue
 			}
-			if trustedDeadline && http.CanonicalHeaderKey(key) == "Retry-After" {
-				continue
-			}
-			headerPath := strings.ReplaceAll(strings.ReplaceAll(key, `\\`, `\\\\`), ".", `\\.`)
-			headers, errSet = sjson.SetBytes(headers, headerPath, values[0])
-			if errSet != nil {
+			if errSet := addHeader(key, values[0], true); errSet != nil {
 				return nil, errSet
 			}
-			hasHeaders = true
+		}
+		if len(body) > 0 && json.Valid(body) {
+			var errHeader error
+			for _, path := range []string{"headers", "error.headers", "response.error.headers"} {
+				headersNode := gjson.GetBytes(body, path)
+				if !headersNode.Exists() || !headersNode.IsObject() {
+					continue
+				}
+				headersNode.ForEach(func(key, value gjson.Result) bool {
+					name := strings.TrimSpace(key.String())
+					if !isResponsesWebsocketRetryAfterHeader(http.CanonicalHeaderKey(name)) {
+						return true
+					}
+					var val string
+					switch value.Type {
+					case gjson.String:
+						val = value.String()
+					case gjson.Number, gjson.True, gjson.False:
+						val = value.Raw
+					default:
+						return true
+					}
+					if errSet := addHeader(name, val, true); errSet != nil {
+						errHeader = errSet
+						return false
+					}
+					return true
+				})
+				if errHeader != nil {
+					return nil, errHeader
+				}
+			}
 		}
 		if hasHeaders {
 			payload, errSet = sjson.SetRawBytes(payload, "headers", headers)
@@ -823,14 +995,21 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 	}
 
 	if len(body) > 0 && json.Valid(body) {
-		errorNode := gjson.GetBytes(body, "error")
-		if errorNode.Exists() {
-			payload, errSet = sjson.SetRawBytes(payload, "error", []byte(errorNode.Raw))
-		} else {
-			payload, errSet = sjson.SetRawBytes(payload, "error", body)
-		}
-		if errSet != nil {
-			return nil, errSet
+		if errObjBytes, ok := extractResponsesWebsocketErrorObject(body); ok {
+			payload, errSet = sjson.SetRawBytes(payload, "error", errObjBytes)
+			if errSet != nil {
+				return nil, errSet
+			}
+			if trustedDeadline {
+				payload, errSet = reconcileResponsesWebsocketErrorRetryAfter(payload, errObjBytes, safeHeaders)
+				if errSet != nil {
+					return nil, errSet
+				}
+			}
+			payload, errSet = normalizeResponsesWebsocketErrorCode(payload, errObjBytes)
+			if errSet != nil {
+				return nil, errSet
+			}
 		}
 	}
 
@@ -853,6 +1032,167 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		}
 	}
 	return payload, nil
+}
+
+func isResponsesWebsocketRetryAfterHeader(canonical string) bool {
+	return canonical == "Retry-After" || canonical == "Retry-After-Ms"
+}
+
+func responsesWebsocketTrustedHeaderValue(headers http.Header, canonicalTarget string) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	if val := strings.TrimSpace(headers.Get(canonicalTarget)); val != "" {
+		return val
+	}
+	for key, values := range headers {
+		if len(values) == 0 || http.CanonicalHeaderKey(strings.TrimSpace(key)) != canonicalTarget {
+			continue
+		}
+		if val := strings.TrimSpace(values[0]); val != "" {
+			return val
+		}
+	}
+	return ""
+}
+
+// reconcileResponsesWebsocketErrorRetryAfter reconciles nested Retry-After
+// and Retry-After-Ms entries inside the copied error.headers object with the
+// pool's trusted retry decision so downstream clients (such as Codex CLI) do
+// not observe stale single-credential backoff hints after pool reconciliation.
+func reconcileResponsesWebsocketErrorRetryAfter(payload []byte, errObjRaw []byte, trusted http.Header) ([]byte, error) {
+	headersNode := gjson.GetBytes(errObjRaw, "headers")
+	if !headersNode.Exists() || !headersNode.IsObject() {
+		return payload, nil
+	}
+	var staleKeys []string
+	remaining := 0
+	headersNode.ForEach(func(key, _ gjson.Result) bool {
+		name := key.String()
+		if isResponsesWebsocketRetryAfterHeader(http.CanonicalHeaderKey(strings.TrimSpace(name))) {
+			staleKeys = append(staleKeys, name)
+		} else {
+			remaining++
+		}
+		return true
+	})
+	if len(staleKeys) == 0 {
+		return payload, nil
+	}
+
+	retryAfter := responsesWebsocketTrustedHeaderValue(trusted, "Retry-After")
+	retryAfterMs := responsesWebsocketTrustedHeaderValue(trusted, "Retry-After-Ms")
+	if remaining == 0 && retryAfter == "" && retryAfterMs == "" {
+		return sjson.DeleteBytes(payload, "error.headers")
+	}
+
+	var errEdit error
+	for _, name := range staleKeys {
+		payload, errEdit = sjson.DeleteBytes(payload, "error.headers."+escapeResponsesWebsocketJSONPathKey(name))
+		if errEdit != nil {
+			return nil, errEdit
+		}
+	}
+	if retryAfter != "" {
+		payload, errEdit = sjson.SetBytes(payload, "error.headers.retry-after", retryAfter)
+		if errEdit != nil {
+			return nil, errEdit
+		}
+	}
+	if retryAfterMs != "" {
+		payload, errEdit = sjson.SetBytes(payload, "error.headers.retry-after-ms", retryAfterMs)
+		if errEdit != nil {
+			return nil, errEdit
+		}
+	}
+	return payload, nil
+}
+
+// escapeResponsesWebsocketJSONPathKey escapes a literal object key for use as
+// one sjson path component.
+func escapeResponsesWebsocketJSONPathKey(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		switch r {
+		case '\\', '.', '*', '?', '|', '#', '@', '!', '=', '<', '>', '%', ':':
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// extractResponsesWebsocketErrorObject extracts an error JSON object from an
+// upstream error body, unwrapping Google-style single-element arrays when needed.
+func extractResponsesWebsocketErrorObject(body []byte) ([]byte, bool) {
+	errorNode := gjson.GetBytes(body, "error")
+	if errorNode.Exists() {
+		if errorNode.IsObject() {
+			return []byte(errorNode.Raw), true
+		}
+		return nil, false
+	}
+	root := gjson.ParseBytes(body)
+	if root.IsObject() {
+		return body, true
+	}
+	if root.IsArray() && len(root.Array()) == 1 {
+		firstError := gjson.GetBytes(body, "0.error")
+		if firstError.Exists() && firstError.IsObject() {
+			return []byte(firstError.Raw), true
+		}
+	}
+	return nil, false
+}
+
+// resolvedResponsesWebsocketErrorCode inspects an error object's code field and
+// returns whether it must be rewritten to conform to the OpenAI Responses
+// WebSocket schema (string or null), along with the replacement string (empty
+// means the field should be deleted).
+func resolvedResponsesWebsocketErrorCode(errObjRaw []byte) (string, bool) {
+	codeNode := gjson.GetBytes(errObjRaw, "code")
+	if !codeNode.Exists() || codeNode.Type == gjson.String || codeNode.Type == gjson.Null {
+		return "", false
+	}
+
+	statusNode := gjson.GetBytes(errObjRaw, "status")
+	if statusNode.Type == gjson.String {
+		if statusStr := strings.TrimSpace(statusNode.String()); statusStr != "" {
+			return statusStr, true
+		}
+	}
+	if codeNode.Type == gjson.Number || codeNode.Type == gjson.True || codeNode.Type == gjson.False {
+		return strings.TrimSpace(codeNode.Raw), true
+	}
+	return "", true
+}
+
+// normalizeResponsesWebsocketErrorCode rewrites error.code on the outer
+// payload so it conforms to the string-or-null schema.
+func normalizeResponsesWebsocketErrorCode(payload []byte, errObjRaw []byte) ([]byte, error) {
+	normalizedCode, needsRewrite := resolvedResponsesWebsocketErrorCode(errObjRaw)
+	if !needsRewrite {
+		return payload, nil
+	}
+	if normalizedCode != "" {
+		return sjson.SetBytes(payload, "error.code", normalizedCode)
+	}
+	return sjson.DeleteBytes(payload, "error.code")
+}
+
+func normalizeResponsesWebsocketErrorPayload(payload []byte) ([]byte, error) {
+	if len(payload) == 0 || !json.Valid(payload) {
+		return payload, nil
+	}
+	errorNode := gjson.GetBytes(payload, "error")
+	if !errorNode.Exists() || !errorNode.IsObject() {
+		return payload, nil
+	}
+	rawErr := []byte(errorNode.Raw)
+	if _, needsRewrite := resolvedResponsesWebsocketErrorCode(rawErr); !needsRewrite {
+		return payload, nil
+	}
+	return normalizeResponsesWebsocketErrorCode(payload, rawErr)
 }
 
 func writeResponsesWebsocketError(writer *responsesWebsocketWriter, wsTimelineLog websocketTimelineAppender, errMsg *interfaces.ErrorMessage) ([]byte, error) {

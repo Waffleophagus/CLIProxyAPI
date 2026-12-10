@@ -37,19 +37,35 @@ func (h *BaseAPIHandler) providersForExecution(modelName, originalRequestedModel
 	return h.getRequestDetailsWithOptions(modelName, allowImageModel, execOptions.AllowSpeechModel)
 }
 
-func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowImageModel, allowSpeechModel bool) (providers []string, normalizedModel string, err *interfaces.ErrorMessage) {
-	resolvedModelName := modelName
+// ResolveRequestedModelName resolves the special "auto" model name while respecting
+// any explicitly registered "auto" (or suffixed "auto(...)") route.
+func ResolveRequestedModelName(modelName string) string {
 	initialSuffix := thinking.ParseSuffix(modelName)
-	if initialSuffix.ModelName == "auto" {
-		resolvedBase := util.ResolveAutoModel(initialSuffix.ModelName)
-		if initialSuffix.HasSuffix {
-			resolvedModelName = fmt.Sprintf("%s(%s)", resolvedBase, initialSuffix.RawSuffix)
-		} else {
-			resolvedModelName = resolvedBase
-		}
-	} else {
-		resolvedModelName = util.ResolveAutoModel(modelName)
+	if initialSuffix.ModelName != "auto" {
+		return modelName
 	}
+	if len(RegisteredModelProviders(modelName, initialSuffix.ModelName)) > 0 {
+		return modelName
+	}
+	resolvedBase := util.ResolveAutoModel(initialSuffix.ModelName)
+	if initialSuffix.HasSuffix {
+		return fmt.Sprintf("%s(%s)", resolvedBase, initialSuffix.RawSuffix)
+	}
+	return resolvedBase
+}
+
+// RegisteredModelProviders resolves a model and its suffix-free base against
+// the registry, falling back to the exact (suffixed) name when the base has no provider.
+func RegisteredModelProviders(modelName, baseModel string) []string {
+	providers := util.GetProviderName(baseModel)
+	if len(providers) == 0 && baseModel != modelName {
+		return util.GetProviderName(modelName)
+	}
+	return providers
+}
+
+func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowImageModel, allowSpeechModel bool) (providers []string, normalizedModel string, err *interfaces.ErrorMessage) {
+	resolvedModelName := ResolveRequestedModelName(modelName)
 
 	parsed := thinking.ParseSuffix(resolvedModelName)
 	baseModel := strings.TrimSpace(parsed.ModelName)
@@ -61,15 +77,10 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowIma
 		return nil, "", errMsg
 	}
 
-	providers = util.GetProviderName(baseModel)
 	// Fallback: if baseModel has no provider but differs from resolvedModelName,
 	// try using the full model name. This handles edge cases where custom models
 	// may be registered with their full suffixed name (e.g., "my-model(8192)").
-	// Evaluated in Story 11.8: This fallback is intentionally preserved to support
-	// custom model registrations that include thinking suffixes.
-	if len(providers) == 0 && baseModel != resolvedModelName {
-		providers = util.GetProviderName(resolvedModelName)
-	}
+	providers = RegisteredModelProviders(resolvedModelName, baseModel)
 
 	if len(providers) == 0 {
 		// The client asked for a model this proxy cannot route. Report it as a request

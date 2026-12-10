@@ -43,6 +43,16 @@ type ClaudeConfig struct {
 	// switches. A nil value (unset) defaults to 7 days; an explicit 0 keeps
 	// the continuity-scoped pin (1h lifetime).
 	SessionDatePinDays *int `yaml:"session-date-pin-days" json:"session-date-pin-days"`
+	// Cloak holds provider-wide defaults for cloaked Claude requests.
+	Cloak ClaudeCloakDefaults `yaml:"cloak,omitempty" json:"cloak,omitempty"`
+}
+
+// ClaudeCloakDefaults configures provider-wide cloak defaults. Per-key cloak
+// config and credential attributes override these values.
+type ClaudeCloakDefaults struct {
+	// CacheTTL selects the default prompt cache TTL for cloaked requests: "5m", "1h", or empty (default).
+	// Mirrors native CLAUDE_CODE_PROMPT_CACHE_TTL.
+	CacheTTL string `yaml:"cache-ttl,omitempty" json:"cache-ttl,omitempty"`
 }
 
 // DefaultClaudeSessionDatePinDays is the session date pin retention applied
@@ -592,6 +602,10 @@ type CloakConfig struct {
 	// CacheUserID controls whether Claude user_id values are cached per API key.
 	// When false, a fresh random user_id is generated for every request.
 	CacheUserID *bool `yaml:"cache-user-id,omitempty" json:"cache-user-id,omitempty"`
+
+	// CacheTTL selects the default prompt cache TTL for cloaked requests: "5m", "1h", or empty (default).
+	// Overrides upstream.claude.cloak.cache-ttl for this credential.
+	CacheTTL string `yaml:"cache-ttl,omitempty" json:"cache-ttl,omitempty"`
 }
 
 // ClaudeKey represents the configuration for a Claude API key,

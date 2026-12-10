@@ -2,11 +2,13 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -181,4 +183,127 @@ func TestProvidersForExecutionForcedGeminiUsesGeminiProvider(t *testing.T) {
 	if model != "agents/test-agent" {
 		t.Fatalf("model = %q, want agents/test-agent", model)
 	}
+}
+func TestReceiveInitialModelExecutionChunkReturnsErrorOnContextCancellation(t *testing.T) {
+	t.Run("canceled_while_waiting", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		dataChan := make(chan []byte)
+		errChan := make(chan *interfaces.ErrorMessage)
+		done := make(chan struct{})
+		var (
+			pending []ModelExecutionChunk
+			errMsg  *interfaces.ErrorMessage
+		)
+		go func() {
+			defer close(done)
+			pending, _, _, errMsg = receiveInitialModelExecutionChunk(ctx, dataChan, errChan)
+		}()
+		cancel()
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			t.Fatal("receiveInitialModelExecutionChunk did not return after cancel")
+		}
+		if len(pending) != 0 {
+			t.Fatalf("pending = %+v, want empty", pending)
+		}
+		if errMsg == nil {
+			t.Fatal("errMsg = nil, want 499 cancellation error")
+		}
+		if errMsg.StatusCode != clienterror.StatusClientClosedRequest {
+			t.Fatalf("StatusCode = %d, want %d", errMsg.StatusCode, clienterror.StatusClientClosedRequest)
+		}
+		if !errors.Is(errMsg.Error, context.Canceled) {
+			t.Fatalf("Error = %v, want context.Canceled", errMsg.Error)
+		}
+	})
+
+	t.Run("deadline_exceeded_while_waiting", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		dataChan := make(chan []byte)
+		errChan := make(chan *interfaces.ErrorMessage)
+		pending, _, _, errMsg := receiveInitialModelExecutionChunk(ctx, dataChan, errChan)
+		if len(pending) != 0 {
+			t.Fatalf("pending = %+v, want empty", pending)
+		}
+		if errMsg == nil {
+			t.Fatal("errMsg = nil, want 504 deadline exceeded error")
+		}
+		if errMsg.StatusCode != http.StatusGatewayTimeout {
+			t.Fatalf("StatusCode = %d, want %d", errMsg.StatusCode, http.StatusGatewayTimeout)
+		}
+		if !errors.Is(errMsg.Error, context.DeadlineExceeded) {
+			t.Fatalf("Error = %v, want context.DeadlineExceeded", errMsg.Error)
+		}
+	})
+
+	t.Run("channels_closed_alongside_cancellation", func(t *testing.T) {
+		for round := range 200 {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			dataChan := make(chan []byte)
+			errChan := make(chan *interfaces.ErrorMessage)
+			close(dataChan)
+			close(errChan)
+			pending, _, _, errMsg := receiveInitialModelExecutionChunk(ctx, dataChan, errChan)
+			if len(pending) != 0 {
+				t.Fatalf("round %d: pending = %+v, want empty", round, pending)
+			}
+			if errMsg == nil {
+				t.Fatalf("round %d: errMsg = nil, want 499 cancellation error", round)
+			}
+			if errMsg.StatusCode != clienterror.StatusClientClosedRequest || !errors.Is(errMsg.Error, context.Canceled) {
+				t.Fatalf("round %d: errMsg = %+v, want 499/context.Canceled", round, errMsg)
+			}
+		}
+	})
+
+	t.Run("already_canceled_with_ready_payload", func(t *testing.T) {
+		for round := range 200 {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			dataChan := make(chan []byte, 1)
+			dataChan <- []byte("data: {\"ok\":true}\n\n")
+			errChan := make(chan *interfaces.ErrorMessage)
+			pending, _, _, errMsg := receiveInitialModelExecutionChunk(ctx, dataChan, errChan)
+			if len(pending) != 0 {
+				t.Fatalf("round %d: pending = %+v, want empty", round, pending)
+			}
+			if errMsg == nil || errMsg.StatusCode != clienterror.StatusClientClosedRequest || !errors.Is(errMsg.Error, context.Canceled) {
+				t.Fatalf("round %d: errMsg = %+v, want 499/context.Canceled", round, errMsg)
+			}
+		}
+	})
+
+	t.Run("canceled_with_pending_upstream_error_prefers_cancellation", func(t *testing.T) {
+		for round := range 200 {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			dataChan := make(chan []byte)
+			errChan := make(chan *interfaces.ErrorMessage, 1)
+			errChan <- &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: errors.New("upstream 502")}
+			close(errChan)
+			pending, _, _, errMsg := receiveInitialModelExecutionChunk(ctx, dataChan, errChan)
+			if len(pending) != 0 {
+				t.Fatalf("round %d: pending = %+v, want empty", round, pending)
+			}
+			if errMsg == nil || errMsg.StatusCode != clienterror.StatusClientClosedRequest || !errors.Is(errMsg.Error, context.Canceled) {
+				t.Fatalf("round %d: errMsg = %+v, want 499/context.Canceled", round, errMsg)
+			}
+		}
+	})
+
+	t.Run("clean_empty_stream_without_cancellation", func(t *testing.T) {
+		dataChan := make(chan []byte)
+		errChan := make(chan *interfaces.ErrorMessage)
+		close(dataChan)
+		close(errChan)
+		pending, _, _, errMsg := receiveInitialModelExecutionChunk(context.Background(), dataChan, errChan)
+		if len(pending) != 0 || errMsg != nil {
+			t.Fatalf("got pending=%+v errMsg=%+v, want empty/nil", pending, errMsg)
+		}
+	})
 }

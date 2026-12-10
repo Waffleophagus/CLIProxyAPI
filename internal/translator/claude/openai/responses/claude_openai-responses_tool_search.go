@@ -122,13 +122,17 @@ func convertResponsesToolSearchToolToClaude(tool gjson.Result, claudeName string
 // convertResponsesToolSearchCallToClaude replays a client tool_search_call as
 // an assistant tool_use and returns it with its raw call id. Hosted calls have
 // no call id and return nil.
-func convertResponsesToolSearchCallToClaude(item gjson.Result, claudeName string) ([]byte, string) {
+func convertResponsesToolSearchCallToClaude(item gjson.Result, claudeName string, allocateID func(string) string) ([]byte, string) {
 	callID := strings.TrimSpace(item.Get("call_id").String())
 	if callID == "" || strings.TrimSpace(item.Get("execution").String()) != "client" {
 		return nil, ""
 	}
+	claudeID := util.SanitizeClaudeToolID(callID)
+	if allocateID != nil {
+		claudeID = allocateID(callID)
+	}
 	toolUse := []byte(`{"type":"tool_use","id":"","name":"","input":{}}`)
-	toolUse, _ = sjson.SetBytes(toolUse, "id", util.SanitizeClaudeToolID(callID))
+	toolUse, _ = sjson.SetBytes(toolUse, "id", claudeID)
 	toolUse, _ = sjson.SetBytes(toolUse, "name", claudeName)
 	arguments := item.Get("arguments")
 	if arguments.Type == gjson.String {

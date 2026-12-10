@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"reflect"
@@ -376,7 +377,7 @@ func payloadNotExistConditionsMatch(payload []byte, root string, paths []string)
 
 func payloadPathMatchesValue(payload []byte, path string, value any) bool {
 	for _, resolvedPath := range resolvePayloadRulePaths(payload, path) {
-		result := gjson.GetBytes(payload, resolvedPath)
+		result := payloadGetPathBytes(payload, resolvedPath)
 		if !result.Exists() {
 			continue
 		}
@@ -389,7 +390,7 @@ func payloadPathMatchesValue(payload []byte, path string, value any) bool {
 
 func payloadPathExists(payload []byte, path string) bool {
 	for _, resolvedPath := range resolvePayloadRulePaths(payload, path) {
-		result := gjson.GetBytes(payload, resolvedPath)
+		result := payloadGetPathBytes(payload, resolvedPath)
 		if result.Exists() && result.Type != gjson.Null {
 			return true
 		}
@@ -398,6 +399,9 @@ func payloadPathExists(payload []byte, path string) bool {
 }
 
 func payloadResultEquals(result gjson.Result, value any) bool {
+	if eq, handled := payloadResultEqualsFast(result, value); handled {
+		return eq
+	}
 	actual, ok := normalizedPayloadResult(result)
 	if !ok {
 		return false
@@ -433,7 +437,7 @@ func normalizedPayloadValue(value any) (any, bool) {
 }
 
 func normalizedPayloadJSON(data []byte) (any, bool) {
-	if len(strings.TrimSpace(string(data))) == 0 {
+	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, false
 	}
 	var out any
@@ -781,18 +785,6 @@ func splitPayloadLogical(query, operator string) []string {
 	}
 	parts = append(parts, strings.TrimSpace(query[start:]))
 	return parts
-}
-
-func payloadQueryTermMatches(item gjson.Result, term string) bool {
-	term = strings.TrimSpace(term)
-	if term == "" || item.Raw == "" {
-		return false
-	}
-	wrapped := make([]byte, 0, len(item.Raw)+2)
-	wrapped = append(wrapped, '[')
-	wrapped = append(wrapped, item.Raw...)
-	wrapped = append(wrapped, ']')
-	return gjson.GetBytes(wrapped, "#("+term+")").Exists()
 }
 
 func removeToolTypeFromPayloadWithRoot(payload []byte, root string, toolType string) []byte {

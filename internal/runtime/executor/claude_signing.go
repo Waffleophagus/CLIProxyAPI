@@ -229,6 +229,26 @@ func claudeBillingCCHDigitsOffset(body []byte) (int, bool) {
 	return 0, false
 }
 
+// claudeBillingRawHasCCHDigits reports whether a raw billing header string already
+// carries computed cch digits (a signed request).
+func claudeBillingRawHasCCHDigits(rawStr string) bool {
+	raw := []byte(rawStr)
+	for searchFrom := 0; searchFrom < len(raw); {
+		relative := bytes.Index(raw[searchFrom:], []byte("cch="))
+		if relative < 0 {
+			return false
+		}
+		prefix := searchFrom + relative
+		digits := prefix + len("cch=")
+		end := digits + claudeCCHLength
+		if end < len(raw) && raw[end] == ';' && isLowerHex(raw[digits:end]) {
+			return true
+		}
+		searchFrom = prefix + len("cch=")
+	}
+	return false
+}
+
 func isLowerHex(value []byte) bool {
 	if len(value) != claudeCCHLength {
 		return false

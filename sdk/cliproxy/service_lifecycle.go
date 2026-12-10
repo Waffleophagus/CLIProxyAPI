@@ -333,8 +333,18 @@ func (s *Service) startModelCatalogUpdaters(ctx context.Context) {
 	s.cfgMu.RUnlock()
 	proxyURL := ""
 	if cfg != nil {
-		registry.StartModelCatalogUpdaters(ctx, cfg.Models)
+		registry.StartModelCatalogUpdatersWithProxyProvider(ctx, cfg.Models, s.currentProxyURL)
 		proxyURL = cfg.ProxyURL
 	}
 	executor.StartXAIVersionUpdater(ctx, proxyURL)
+}
+
+// currentProxyURL returns the live requests.proxy-url so control-plane fetchers
+// pick up hot-reloaded proxy settings.
+func (s *Service) currentProxyURL() string {
+	cfg := s.currentConfig()
+	if cfg == nil {
+		return ""
+	}
+	return cfg.ProxyURL
 }

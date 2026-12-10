@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 
 	internalcache "github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
@@ -121,9 +120,9 @@ func cacheClaudeThinkingReplayResponse(ctx context.Context, scope claudeThinking
 		cacheClaudeThinkingReplayContent(ctx, scope, []byte(content.Raw))
 		return
 	}
-	accumulator := newClaudeThinkingReplayStreamAccumulator()
-	accumulator.observe(response)
-	if content, completed := accumulator.content(); completed {
+	var accumulator helps.ClaudeContentStream
+	accumulator.ObserveSSE(response)
+	if content, completed := accumulator.Content(); completed {
 		cacheClaudeThinkingReplayContent(ctx, scope, content)
 	}
 }
@@ -289,201 +288,6 @@ func claudeCanonicalJSON(raw []byte) ([]byte, bool) {
 	return canonical, true
 }
 
-type claudeThinkingReplayStreamBlock struct {
-	raw                  []byte
-	text                 strings.Builder
-	thinking             strings.Builder
-	signature            strings.Builder
-	input                strings.Builder
-	textInitialized      bool
-	thinkingInitialized  bool
-	signatureInitialized bool
-	hasInputDelta        bool
-	finished             bool
-}
-
-type claudeThinkingReplayStreamAccumulator struct {
-	blocks        map[int]*claudeThinkingReplayStreamBlock
-	observed      bool
-	complete      bool
-	upstreamError bool
-	abandoned     bool
-	bytesUsed     int
-}
-
-func newClaudeThinkingReplayStreamAccumulator() *claudeThinkingReplayStreamAccumulator {
-	return &claudeThinkingReplayStreamAccumulator{blocks: make(map[int]*claudeThinkingReplayStreamBlock)}
-}
-
-func (a *claudeThinkingReplayStreamAccumulator) observe(chunk []byte) {
-	for _, line := range bytes.Split(chunk, []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if !bytes.HasPrefix(line, []byte("data:")) {
-			continue
-		}
-		payload := bytes.TrimSpace(line[len("data:"):])
-		if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
-			continue
-		}
-		if !gjson.ValidBytes(payload) {
-			a.abandon()
-			continue
-		}
-		root := gjson.ParseBytes(payload)
-		switch root.Get("type").String() {
-		case "message_start":
-			a.observed = true
-		case "content_block_start":
-			if !a.abandoned {
-				a.observeBlockStart(root)
-			}
-		case "content_block_delta":
-			if !a.abandoned {
-				a.observeBlockDelta(root)
-			}
-		case "content_block_stop":
-			if !a.abandoned {
-				a.finishBlock(int(root.Get("index").Int()))
-			}
-		case "message_stop":
-			a.complete = true
-		case "error":
-			a.upstreamError = true
-			a.abandon()
-		}
-	}
-}
-
-func (a *claudeThinkingReplayStreamAccumulator) observeBlockStart(root gjson.Result) {
-	index := int(root.Get("index").Int())
-	block := root.Get("content_block")
-	if !block.IsObject() || len(a.blocks) >= internalcache.ClaudeThinkingReplayCacheMaxBlocksPerTurn {
-		a.abandon()
-		return
-	}
-	if _, exists := a.blocks[index]; exists {
-		a.abandon()
-		return
-	}
-	raw := []byte(block.Raw)
-	if !a.reserveBytes(len(raw)) {
-		return
-	}
-	a.blocks[index] = &claudeThinkingReplayStreamBlock{raw: append([]byte(nil), raw...)}
-}
-
-func (a *claudeThinkingReplayStreamAccumulator) observeBlockDelta(root gjson.Result) {
-	index := int(root.Get("index").Int())
-	block, ok := a.blocks[index]
-	if !ok {
-		a.abandon()
-		return
-	}
-	delta := root.Get("delta")
-	switch delta.Get("type").String() {
-	case "text_delta":
-		a.appendBlockText(block, &block.text, &block.textInitialized, "text", delta.Get("text").String())
-	case "thinking_delta":
-		a.appendBlockText(block, &block.thinking, &block.thinkingInitialized, "thinking", delta.Get("thinking").String())
-	case "signature_delta":
-		a.appendBlockText(block, &block.signature, &block.signatureInitialized, "signature", delta.Get("signature").String())
-	case "input_json_delta":
-		suffix := delta.Get("partial_json").String()
-		if a.reserveBytes(len(suffix)) {
-			block.input.WriteString(suffix)
-			block.hasInputDelta = true
-		}
-	default:
-		a.abandon()
-	}
-}
-
-func (a *claudeThinkingReplayStreamAccumulator) appendBlockText(block *claudeThinkingReplayStreamBlock, builder *strings.Builder, initialized *bool, path, suffix string) {
-	if !*initialized {
-		initial := gjson.GetBytes(block.raw, path).String()
-		if !a.reserveBytes(len(initial)) {
-			return
-		}
-		builder.WriteString(initial)
-		*initialized = true
-	}
-	if a.reserveBytes(len(suffix)) {
-		builder.WriteString(suffix)
-	}
-}
-
-func (a *claudeThinkingReplayStreamAccumulator) finishBlock(index int) {
-	block, ok := a.blocks[index]
-	if !ok {
-		a.abandon()
-		return
-	}
-	if block.hasInputDelta && !gjson.Valid(block.input.String()) {
-		a.abandon()
-		return
-	}
-	block.finished = true
-}
-
-func (a *claudeThinkingReplayStreamAccumulator) reserveBytes(count int) bool {
-	if count < 0 || a.bytesUsed > internalcache.ClaudeThinkingReplayCacheMaxBytesPerSession-count {
-		a.abandon()
-		return false
-	}
-	a.bytesUsed += count
-	return true
-}
-
-func (a *claudeThinkingReplayStreamAccumulator) abandon() {
-	a.abandoned = true
-	a.blocks = nil
-	a.bytesUsed = 0
-}
-
-func (a *claudeThinkingReplayStreamAccumulator) content() ([]byte, bool) {
-	if !a.observed || !a.complete || a.upstreamError || a.abandoned {
-		return nil, false
-	}
-	indexes := make([]int, 0, len(a.blocks))
-	for index := range a.blocks {
-		indexes = append(indexes, index)
-	}
-	sort.Ints(indexes)
-	parts := make([][]byte, 0, len(indexes))
-	for _, index := range indexes {
-		block := a.blocks[index]
-		if !block.finished {
-			a.abandon()
-			return nil, false
-		}
-		raw := append([]byte(nil), block.raw...)
-		var errSet error
-		if block.textInitialized {
-			raw, errSet = sjson.SetBytes(raw, "text", block.text.String())
-		}
-		if errSet == nil && block.thinkingInitialized {
-			raw, errSet = sjson.SetBytes(raw, "thinking", block.thinking.String())
-		}
-		if errSet == nil && block.signatureInitialized {
-			raw, errSet = sjson.SetBytes(raw, "signature", block.signature.String())
-		}
-		if errSet == nil && block.hasInputDelta {
-			raw, errSet = sjson.SetRawBytes(raw, "input", []byte(block.input.String()))
-		}
-		if errSet != nil {
-			a.abandon()
-			return nil, false
-		}
-		parts = append(parts, raw)
-	}
-	content := helps.JoinRawJSONArray(parts)
-	if len(content) > internalcache.ClaudeThinkingReplayCacheMaxBytesPerSession {
-		a.abandon()
-		return nil, false
-	}
-	return content, true
-}
-
 func wrapClaudeThinkingReplayStream(ctx context.Context, result *cliproxyexecutor.StreamResult, scope claudeThinkingReplayScope) *cliproxyexecutor.StreamResult {
 	if result == nil || !scope.valid() {
 		return result
@@ -491,13 +295,13 @@ func wrapClaudeThinkingReplayStream(ctx context.Context, result *cliproxyexecuto
 	out := make(chan cliproxyexecutor.StreamChunk)
 	go func() {
 		defer close(out)
-		accumulator := newClaudeThinkingReplayStreamAccumulator()
+		var accumulator helps.ClaudeContentStream
 		hasError := false
 		for chunk := range result.Chunks {
 			if chunk.Err != nil {
 				hasError = true
 			} else {
-				accumulator.observe(chunk.Payload)
+				accumulator.ObserveSSE(chunk.Payload)
 			}
 			select {
 			case out <- chunk:
@@ -508,11 +312,11 @@ func wrapClaudeThinkingReplayStream(ctx context.Context, result *cliproxyexecuto
 		if hasError {
 			return
 		}
-		if content, completed := accumulator.content(); completed {
+		if content, completed := accumulator.Content(); completed {
 			cacheClaudeThinkingReplayContent(ctx, scope, content)
 			return
 		}
-		if accumulator.upstreamError && scope.replayApplied {
+		if accumulator.UpstreamError && scope.replayApplied {
 			clearClaudeThinkingReplayContent(ctx, scope)
 		}
 	}()

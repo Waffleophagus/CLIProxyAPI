@@ -168,6 +168,8 @@ upstream:
     # server-side-fallback: false # Inject Anthropic server-side refusal fallbacks (opus-5-5 -> opus-4-8, fable-5-1 -> opus-5) into cloaked requests.
     # session-date-pin-days: 7 # Keep the cloaked currentDate stable per session; 0 = 1h pin.
     # disable-cloaking-model-list: false # Return original model IDs in Anthropic model lists.
+    # cloak:
+    #   cache-ttl: "" # Default prompt cache TTL for cloaked requests: "5m" or "1h" (empty: 1h on Claude Code CLI profiles).
     # Claude Code CLI fingerprint defaults. Change only after measuring a new Claude Code release.
     # header-defaults:
     #   user-agent: "claude-cli/2.1.321 (external, cli)"
@@ -231,6 +233,7 @@ upstream:
 #             strict-mode: false # true keeps only Claude Code system blocks.
 #             sensitive-words: ["proxy"] # Obfuscated with zero-width characters.
 #             cache-user-id: false # Reuse one user_id per key.
+#             cache-ttl: "" # "5m" or "1h"; overrides upstream.claude.cloak.cache-ttl (credential attribute: cloak_cache_ttl).
 #           # fingerprint-profile: "claude-code-cli" # Send the Claude Code CLI wire fingerprint.
 #
 #   xai:

@@ -3,10 +3,12 @@ package registry
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -122,5 +124,280 @@ func TestCatalogRefreshKeepsLastValidData(t *testing.T) {
 	u.refresh(context.Background(), "", 0)
 	if last != "last valid" {
 		t.Fatal("invalid catalog changed data")
+	}
+}
+
+func setCatalogFetchTimeoutForTest(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	catalogRuntime.Lock()
+	old := catalogRuntime.fetchTimeout
+	catalogRuntime.fetchTimeout = timeout
+	catalogRuntime.Unlock()
+	t.Cleanup(func() {
+		catalogRuntime.Lock()
+		catalogRuntime.fetchTimeout = old
+		catalogRuntime.Unlock()
+	})
+}
+
+func TestCatalogFetcherTimesOutStalledPrimaryAndFailsOver(t *testing.T) {
+	if got := currentCatalogFetchTimeout(); got != 30*time.Second {
+		t.Fatalf("default currentCatalogFetchTimeout() = %v, want %v", got, 30*time.Second)
+	}
+	setCatalogFetchTimeoutForTest(t, 120*time.Millisecond)
+
+	t.Run("stalled_headers", func(t *testing.T) {
+		stalledPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		defer stalledPrimary.Close()
+
+		var secondaryHits atomic.Int32
+		healthySecondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			secondaryHits.Add(1)
+			_, _ = w.Write(embeddedModelsJSON)
+		}))
+		defer healthySecondary.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		fetch := catalogFetcher(embeddedModelsJSON, []string{stalledPrimary.URL, healthySecondary.URL}, validateCatalogBytes)
+
+		type fetchResult struct {
+			data []byte
+			err  error
+		}
+		done := make(chan fetchResult, 1)
+		go func() {
+			data, errFetch := fetch(ctx, "")
+			done <- fetchResult{data: data, err: errFetch}
+		}()
+
+		select {
+		case res := <-done:
+			if res.err != nil {
+				t.Fatalf("fetch failed after stalled primary: %v", res.err)
+			}
+			if secondaryHits.Load() != 1 {
+				t.Fatalf("secondaryHits = %d, want 1", secondaryHits.Load())
+			}
+			if len(res.data) == 0 {
+				t.Fatal("expected non-empty catalog payload from secondary mirror")
+			}
+		case <-time.After(3 * time.Second):
+			cancel()
+			<-done
+			t.Fatal("catalog fetch hung on stalled primary mirror instead of failing over to secondary mirror")
+		}
+	})
+
+	t.Run("stalled_body", func(t *testing.T) {
+		stalledBodyPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("{"))
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			<-r.Context().Done()
+		}))
+		defer stalledBodyPrimary.Close()
+
+		var secondaryHits atomic.Int32
+		healthySecondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			secondaryHits.Add(1)
+			_, _ = w.Write(embeddedModelsJSON)
+		}))
+		defer healthySecondary.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		fetch := catalogFetcher(embeddedModelsJSON, []string{stalledBodyPrimary.URL, healthySecondary.URL}, validateCatalogBytes)
+		data, errFetch := fetch(ctx, "")
+		if errFetch != nil {
+			t.Fatalf("fetch failed after body-stalled primary: %v", errFetch)
+		}
+		if secondaryHits.Load() != 1 || len(data) == 0 {
+			t.Fatalf("unexpected secondary failover result: hits=%d len=%d", secondaryHits.Load(), len(data))
+		}
+	})
+
+	t.Run("parent_canceled_aborts_without_failover", func(t *testing.T) {
+		setCatalogFetchTimeoutForTest(t, 5*time.Second)
+
+		started := make(chan struct{})
+		stalledPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-r.Context().Done()
+		}))
+		defer stalledPrimary.Close()
+
+		var secondaryHits atomic.Int32
+		healthySecondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			secondaryHits.Add(1)
+			_, _ = w.Write(embeddedModelsJSON)
+		}))
+		defer healthySecondary.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		fetch := catalogFetcher(embeddedModelsJSON, []string{stalledPrimary.URL, healthySecondary.URL}, validateCatalogBytes)
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, errFetch := fetch(ctx, "")
+			errCh <- errFetch
+		}()
+
+		<-started
+		cancel()
+
+		select {
+		case errFetch := <-errCh:
+			if errFetch == nil {
+				t.Fatal("expected error when parent context is canceled")
+			}
+			if secondaryHits.Load() != 0 {
+				t.Fatalf("secondaryHits = %d, want 0 after parent cancellation", secondaryHits.Load())
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("fetch did not abort promptly when parent context was canceled")
+		}
+	})
+}
+
+func TestReadCatalogSourceProxyHandling(t *testing.T) {
+	t.Run("configured_http_proxy", func(t *testing.T) {
+		targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(embeddedModelsJSON)
+		}))
+		defer targetSrv.Close()
+
+		var proxied atomic.Bool
+		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proxied.Store(true)
+			outbound, errReq := http.NewRequestWithContext(r.Context(), r.Method, r.URL.String(), nil)
+			if errReq != nil {
+				http.Error(w, errReq.Error(), http.StatusBadGateway)
+				return
+			}
+			outbound.Header = r.Header.Clone()
+			direct := &http.Client{Transport: &http.Transport{Proxy: nil}}
+			resp, errDo := direct.Do(outbound)
+			if errDo != nil {
+				http.Error(w, errDo.Error(), http.StatusBadGateway)
+				return
+			}
+			defer func() {
+				if errClose := resp.Body.Close(); errClose != nil {
+					t.Errorf("proxy upstream response body close error: %v", errClose)
+				}
+			}()
+			for key, values := range resp.Header {
+				for _, value := range values {
+					w.Header().Add(key, value)
+				}
+			}
+			w.WriteHeader(resp.StatusCode)
+			_, _ = io.Copy(w, resp.Body)
+		}))
+		defer proxySrv.Close()
+
+		ctx := withCatalogProxyURL(context.Background(), proxySrv.URL)
+		data, errRead := readCatalogSource(ctx, targetSrv.URL)
+		if errRead != nil {
+			t.Fatalf("readCatalogSource() error = %v", errRead)
+		}
+		if !proxied.Load() {
+			t.Fatal("expected readCatalogSource to route through configured proxy")
+		}
+		if string(data) != string(embeddedModelsJSON) {
+			t.Fatal("readCatalogSource returned unexpected payload")
+		}
+	})
+
+	t.Run("direct_mode_disables_env_proxy", func(t *testing.T) {
+		for _, mode := range []string{"direct", "none"} {
+			client, closeTransport, errClient := catalogHTTPClient(mode)
+			if errClient != nil {
+				t.Fatalf("catalogHTTPClient(%q) error = %v", mode, errClient)
+			}
+			if closeTransport != nil {
+				defer closeTransport()
+			}
+			transport, ok := client.Transport.(*http.Transport)
+			if !ok || transport == nil {
+				t.Fatalf("client.Transport = %T, want non-nil *http.Transport for %q", client.Transport, mode)
+			}
+			if transport.Proxy != nil {
+				t.Fatalf("expected transport.Proxy == nil for %q mode", mode)
+			}
+		}
+	})
+
+	t.Run("invalid_proxy_rejects_without_direct_fallback", func(t *testing.T) {
+		var targetHits atomic.Int32
+		targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			_, _ = w.Write(embeddedModelsJSON)
+		}))
+		defer targetSrv.Close()
+
+		ctx := withCatalogProxyURL(context.Background(), "ftp://secret-user:secret-pass@127.0.0.1:21")
+		_, errRead := readCatalogSource(ctx, targetSrv.URL)
+		if errRead == nil {
+			t.Fatal("readCatalogSource() error = nil, want error for invalid proxy")
+		}
+		if strings.Contains(errRead.Error(), "secret-user") || strings.Contains(errRead.Error(), "secret-pass") {
+			t.Fatalf("error leaked proxy credentials: %v", errRead)
+		}
+		if hits := targetHits.Load(); hits != 0 {
+			t.Fatalf("target server received %d direct requests on invalid proxy, want 0", hits)
+		}
+	})
+
+	t.Run("local_file_ignores_invalid_proxy", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "models.json")
+		if errWrite := os.WriteFile(path, embeddedModelsJSON, 0600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		ctx := withCatalogProxyURL(context.Background(), "ftp://bad-proxy:21")
+		data, errRead := readCatalogSource(ctx, path)
+		if errRead != nil {
+			t.Fatalf("readCatalogSource(local) error = %v", errRead)
+		}
+		if string(data) != string(embeddedModelsJSON) {
+			t.Fatal("readCatalogSource(local) returned unexpected payload")
+		}
+	})
+}
+
+func TestCatalogUpdaterRestartsWhenProxyChanges(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	proxies := make(chan string, 4)
+	u := &catalogUpdater{
+		fetch: func(ctx context.Context, _ string) ([]byte, error) {
+			proxyURL, _ := catalogProxyURLFromContext(ctx)
+			proxies <- proxyURL
+			return nil, errors.New("not published")
+		},
+		publish: func([]byte) ([]string, error) { return nil, nil },
+	}
+	u.configureWithProxy(ctx, "https://catalog.example/models.json", "http://proxy-a:8080")
+	if got := <-proxies; got != "http://proxy-a:8080" {
+		t.Fatalf("first fetch proxy = %q, want proxy-a", got)
+	}
+	generation := u.generation
+	u.configureWithProxy(ctx, "https://catalog.example/models.json", "http://proxy-a:8080")
+	if u.generation != generation {
+		t.Fatal("unchanged source and proxy must not restart the updater")
+	}
+	u.configureWithProxy(ctx, "https://catalog.example/models.json", "http://proxy-b:8080")
+	if u.generation == generation {
+		t.Fatal("changed proxy must restart the updater")
+	}
+	if got := <-proxies; got != "http://proxy-b:8080" {
+		t.Fatalf("fetch proxy after reload = %q, want proxy-b", got)
 	}
 }

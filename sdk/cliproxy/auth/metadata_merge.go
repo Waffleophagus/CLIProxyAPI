@@ -45,6 +45,13 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 				continue
 			}
 		}
+		if strings.EqualFold(strings.TrimSpace(target.Provider), "claude") {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "organization_type", "rate_limit_tier":
+				// These describe the current upstream OAuth plan, not operator policy.
+				continue
+			}
+		}
 		if _, exists := target.Metadata[k]; !exists {
 			target.Metadata[k] = v
 		}
@@ -107,10 +114,12 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 		finalDisabled = updatedDisabled
 	}
 
+	now := time.Now()
 	if finalDisabled {
 		merged.Disabled = true
 		merged.Status = StatusDisabled
 		merged.Metadata["disabled"] = true
+		preserveClaudeAccountOnHoldMetadata(current, merged)
 	} else {
 		merged.Disabled = false
 		if merged.Status == StatusDisabled {
@@ -120,22 +129,23 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 
 		if hasNewConcurrentError {
 			// A new error occurred concurrently (e.g. 503, 429, timeout). Preserve it.
-			merged.LastError = current.LastError
+			merged.LastError = cloneError(current.LastError)
 			merged.Status = current.Status
 			merged.Unavailable = current.Unavailable
 			merged.StatusMessage = current.StatusMessage
-		} else if current.Quota.Exceeded && current.Quota.Reason == "credential_quota" && current.Quota.NextRecoverAt.After(time.Now()) {
+		} else if current.Quota.Exceeded && current.Quota.Reason == "credential_quota" && current.Quota.NextRecoverAt.After(now) {
 			// Preserve active credential quota
 			merged.Unavailable = current.Unavailable
 			merged.Status = current.Status
 			merged.StatusMessage = current.StatusMessage
-		} else if current.Unavailable && current.NextRetryAfter.After(time.Now()) {
+		} else if current.Unavailable && current.NextRetryAfter.After(now) {
 			// Preserve active cooldown
 			merged.Unavailable = current.Unavailable
 			merged.Status = current.Status
 			merged.StatusMessage = current.StatusMessage
 		} else if (updated.Status == StatusActive || updated.Status == "" || (baseDisabled && !currentDisabled && updated.Status == StatusDisabled)) && (merged.RejectedAccessToken == "" || authAccessToken(merged) != merged.RejectedAccessToken) {
 			// Successful refresh clears previous auth error and restores active
+			clearClaudeAccountOnHoldMetadata(merged)
 			merged.Status = StatusActive
 			merged.Unavailable = false
 			merged.StatusMessage = ""
@@ -181,7 +191,7 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 			changedByUser := !reflect.DeepEqual(baseState, currentState)
 
 			if changedByExecutor && !changedByUser {
-				merged.ModelStates[model] = updState
+				merged.ModelStates[model] = updState.Clone()
 			}
 		}
 		if baseModels != nil {

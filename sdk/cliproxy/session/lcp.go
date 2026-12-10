@@ -110,14 +110,18 @@ func ExtractCanonicalTurns(format sdktranslator.Format, payload []byte) []Canoni
 	return normalizeCanonicalTurns(turns)
 }
 
+func isPresentJSON(value gjson.Result) bool {
+	return value.Exists() && value.Type != gjson.Null
+}
+
 func inferCanonicalFormat(root gjson.Result) sdktranslator.Format {
-	if root.Get("instructions").Exists() {
+	if isPresentJSON(root.Get("instructions")) {
 		return sdktranslator.FormatOpenAIResponse
 	}
-	if root.Get("input").Exists() {
+	if isPresentJSON(root.Get("input")) {
 		return sdktranslator.FormatOpenAIResponse
 	}
-	if root.Get("system").Exists() {
+	if isPresentJSON(root.Get("system")) {
 		return sdktranslator.FormatClaude
 	}
 	return sdktranslator.FormatOpenAI
@@ -125,8 +129,8 @@ func inferCanonicalFormat(root gjson.Result) sdktranslator.Format {
 
 func appendMessagesTurns(turns *[]CanonicalTurn, root gjson.Result, includeTopLevelSystem bool) {
 	if includeTopLevelSystem {
-		if system := root.Get("system"); system.Exists() {
-			appendTurn(turns, "system", canonicalPartsFromJSON(system))
+		if system := root.Get("system"); isPresentJSON(system) {
+			appendTurn(turns, "system", canonicalPartsFromJSON(system, true))
 		}
 	}
 	root.Get("messages").ForEach(func(_, message gjson.Result) bool {
@@ -137,15 +141,16 @@ func appendMessagesTurns(turns *[]CanonicalTurn, root gjson.Result, includeTopLe
 		if role == "" {
 			role = "unknown"
 		}
+		maskSystem := role == "system"
 		content := message.Get("content")
-		parts := canonicalPartsFromJSON(content)
+		parts := canonicalPartsFromJSON(content, maskSystem)
 		for _, key := range []string{"tool_calls", "tool_call", "function_call", "tool_use"} {
-			if value := message.Get(key); value.Exists() {
-				parts = append(parts, canonicalPartsFromJSON(value)...)
+			if value := message.Get(key); isPresentJSON(value) {
+				parts = append(parts, canonicalPartsFromJSON(value, maskSystem)...)
 			}
 		}
 		if len(parts) == 0 && !content.Exists() {
-			parts = canonicalPartsFromJSON(message)
+			parts = canonicalPartsFromJSON(message, maskSystem)
 		}
 		appendTurn(turns, role, parts)
 		return true
@@ -153,18 +158,18 @@ func appendMessagesTurns(turns *[]CanonicalTurn, root gjson.Result, includeTopLe
 }
 
 func appendResponsesTurns(turns *[]CanonicalTurn, root gjson.Result) {
-	if instructions := root.Get("instructions"); instructions.Exists() {
-		appendTurn(turns, "system", canonicalPartsFromJSON(instructions))
+	if instructions := root.Get("instructions"); isPresentJSON(instructions) {
+		appendTurn(turns, "system", canonicalPartsFromJSON(instructions, true))
 	}
 	if !hasCanonicalTurnCapacity(turns) {
 		return
 	}
 	input := root.Get("input")
-	if !input.Exists() {
+	if !isPresentJSON(input) {
 		return
 	}
 	if input.Type == gjson.String {
-		appendTurn(turns, "user", canonicalPartsFromJSON(input))
+		appendTurn(turns, "user", canonicalPartsFromJSON(input, false))
 		return
 	}
 	input.ForEach(func(_, item gjson.Result) bool {
@@ -187,10 +192,11 @@ func appendResponsesTurns(turns *[]CanonicalTurn, root gjson.Result) {
 		default:
 			role = "unknown"
 		}
+		maskSystem := role == "system"
 		content := item.Get("content")
-		parts := canonicalPartsFromJSON(content)
+		parts := canonicalPartsFromJSON(content, maskSystem)
 		if len(parts) == 0 && !content.Exists() {
-			parts = canonicalPartsFromJSON(item)
+			parts = canonicalPartsFromJSON(item, maskSystem)
 		}
 		appendTurn(turns, role, parts)
 		return true
@@ -208,13 +214,13 @@ func hasCanonicalTurnCapacity(turns *[]CanonicalTurn) bool {
 	return turns != nil && len(*turns) < maxCanonicalTurns
 }
 
-func canonicalPartsFromJSON(value gjson.Result) []CanonicalPart {
-	if !value.Exists() {
+func canonicalPartsFromJSON(value gjson.Result, maskSystemDynamics bool) []CanonicalPart {
+	if !isPresentJSON(value) {
 		return nil
 	}
 	switch value.Type {
 	case gjson.String:
-		return []CanonicalPart{canonicalTextPart(value)}
+		return []CanonicalPart{canonicalTextPart(value, maskSystemDynamics)}
 	case gjson.Number, gjson.True, gjson.False:
 		return []CanonicalPart{{Kind: "value", Value: value.Raw, OriginalSize: len(value.Raw)}}
 	case gjson.JSON:
@@ -225,11 +231,14 @@ func canonicalPartsFromJSON(value gjson.Result) []CanonicalPart {
 			parts := make([]CanonicalPart, 0, maxCanonicalPartsPerTurn+1)
 			var droppedCount int
 			value.ForEach(func(_, child gjson.Result) bool {
+				if !isPresentJSON(child) {
+					return true
+				}
 				if len(parts) >= maxCanonicalPartsPerTurn {
 					droppedCount++
 					return true
 				}
-				childParts := canonicalPartsFromJSON(child)
+				childParts := canonicalPartsFromJSON(child, maskSystemDynamics)
 				parts = limitCanonicalParts(parts, childParts)
 				return true
 			})
@@ -238,35 +247,53 @@ func canonicalPartsFromJSON(value gjson.Result) []CanonicalPart {
 			}
 			return parts
 		}
-		if text := value.Get("text"); text.Type == gjson.String {
-			return []CanonicalPart{canonicalTextPart(text)}
-		}
-		if content := value.Get("content"); content.Exists() {
-			return canonicalPartsFromJSON(content)
-		}
-		if parts := value.Get("parts"); parts.Exists() {
-			return canonicalPartsFromJSON(parts)
-		}
 		typ := strings.ToLower(strings.TrimSpace(value.Get("type").String()))
+		if text := value.Get("text"); text.Type == gjson.String {
+			textPart := canonicalTextPart(text, maskSystemDynamics)
+			if textPart.Value != "" ||
+				(!isPresentJSON(value.Get("content")) && !isPresentJSON(value.Get("parts")) && !isToolPartType(typ) && !hasMediaField(value)) {
+				return []CanonicalPart{textPart}
+			}
+		}
+		content := value.Get("content")
+		if isPresentJSON(content) {
+			return canonicalPartsFromJSON(content, maskSystemDynamics)
+		}
+		parts := value.Get("parts")
+		if isPresentJSON(parts) {
+			return canonicalPartsFromJSON(parts, maskSystemDynamics)
+		}
 		if typ == "input_text" || typ == "output_text" || typ == "text" {
-			if text := value.Get("text"); text.Exists() {
-				return []CanonicalPart{canonicalTextPart(text)}
+			if text := value.Get("text"); isPresentJSON(text) {
+				return []CanonicalPart{canonicalTextPart(text, maskSystemDynamics)}
 			}
 		}
 		if isToolPartType(typ) {
-			return []CanonicalPart{canonicalJSONPart("tool:"+typ, value)}
+			return []CanonicalPart{canonicalToolJSONPart("tool:"+typ, value)}
 		}
-		if value.Get("image_url").Exists() || value.Get("inlineData").Exists() || value.Get("inline_data").Exists() || value.Get("fileData").Exists() || value.Get("file_data").Exists() || value.Get("source").Exists() {
-			return []CanonicalPart{canonicalJSONPart("media", value)}
+		if hasMediaField(value) {
+			return []CanonicalPart{canonicalToolJSONPart("media", value)}
 		}
-		return []CanonicalPart{canonicalJSONPart("json", value)}
+		if content.Exists() || parts.Exists() {
+			return nil
+		}
+		return []CanonicalPart{canonicalToolJSONPart("json", value)}
 	default:
 		return []CanonicalPart{canonicalJSONPart("value", value)}
 	}
 }
 
-func canonicalTextPart(value gjson.Result) CanonicalPart {
-	text := normalizeText(value.String(), false)
+func hasMediaField(value gjson.Result) bool {
+	return isPresentJSON(value.Get("image_url")) ||
+		isPresentJSON(value.Get("inlineData")) ||
+		isPresentJSON(value.Get("inline_data")) ||
+		isPresentJSON(value.Get("fileData")) ||
+		isPresentJSON(value.Get("file_data")) ||
+		isPresentJSON(value.Get("source"))
+}
+
+func canonicalTextPart(value gjson.Result, maskSystemDynamics bool) CanonicalPart {
+	text := normalizeText(value.String(), maskSystemDynamics)
 	if len(text) > largePartThreshold {
 		return CanonicalPart{
 			Kind:         "text",
@@ -280,7 +307,93 @@ func canonicalTextPart(value gjson.Result) CanonicalPart {
 }
 
 func canonicalJSONPart(kind string, value gjson.Result) CanonicalPart {
-	raw := value.Raw
+	return canonicalJSONPartRaw(kind, value.Raw)
+}
+
+func canonicalToolJSONPart(kind string, value gjson.Result) CanonicalPart {
+	return canonicalJSONPartRaw(kind, stripVolatileToolFields(value))
+}
+
+// stripVolatileToolFields drops volatile thought signature keys (top level and under
+// extra_content / extraContent / .google) from a tool, media or generic JSON part so
+// they do not perturb fingerprints. Objects are always rebuilt with compact framing
+// so sampled large payloads fingerprint stably.
+func stripVolatileToolFields(value gjson.Result) string {
+	if !value.IsObject() {
+		return value.Raw
+	}
+	var pairs []string
+	value.ForEach(func(key, val gjson.Result) bool {
+		if key.Raw == "" || val.Raw == "" {
+			return true
+		}
+		switch key.String() {
+		case "thoughtSignature", "thought_signature":
+			return true
+		case "extra_content", "extraContent":
+			if val.IsObject() {
+				rebuiltExtra, keepExtra := stripVolatileExtraContentObject(val)
+				if !keepExtra {
+					return true
+				}
+				pairs = append(pairs, key.Raw+":"+rebuiltExtra)
+				return true
+			}
+		}
+		pairs = append(pairs, key.Raw+":"+val.Raw)
+		return true
+	})
+	return "{" + strings.Join(pairs, ",") + "}"
+}
+
+func stripVolatileExtraContentObject(extra gjson.Result) (string, bool) {
+	var pairs []string
+	extra.ForEach(func(key, val gjson.Result) bool {
+		if key.Raw == "" || val.Raw == "" {
+			return true
+		}
+		switch key.String() {
+		case "thoughtSignature", "thought_signature":
+			return true
+		case "google":
+			if val.IsObject() {
+				rebuiltGoogle, keepGoogle := stripVolatileGoogleObject(val)
+				if !keepGoogle {
+					return true
+				}
+				pairs = append(pairs, key.Raw+":"+rebuiltGoogle)
+				return true
+			}
+		}
+		pairs = append(pairs, key.Raw+":"+val.Raw)
+		return true
+	})
+	if len(pairs) == 0 {
+		return "", false
+	}
+	return "{" + strings.Join(pairs, ",") + "}", true
+}
+
+func stripVolatileGoogleObject(google gjson.Result) (string, bool) {
+	var pairs []string
+	google.ForEach(func(key, val gjson.Result) bool {
+		if key.Raw == "" || val.Raw == "" {
+			return true
+		}
+		switch key.String() {
+		case "thoughtSignature", "thought_signature":
+			return true
+		}
+		pairs = append(pairs, key.Raw+":"+val.Raw)
+		return true
+	})
+	if len(pairs) == 0 {
+		return "", false
+	}
+	return "{" + strings.Join(pairs, ",") + "}", true
+}
+
+func canonicalJSONPartRaw(kind, raw string) CanonicalPart {
 	if len(raw) > largePartThreshold {
 		return CanonicalPart{
 			Kind:         kind,
@@ -549,6 +662,9 @@ type lcpGroup struct {
 	prefixKeys        []string
 	expiresAt         time.Time
 	lastAccessNumber  uint64
+	// unboundAccessNumber records the access generation at which UnbindSessionBefore
+	// cleared authID; zero while the group is bound.
+	unboundAccessNumber uint64
 }
 
 // NewMerklePrefixMatcher creates a bounded matcher with a one-hour default TTL.
@@ -886,6 +1002,40 @@ func (m *MerklePrefixMatcher) RemoveSessionBefore(namespace, sessionID, authID s
 	return len(toRemove) > 0
 }
 
+// UnbindSessionBefore clears the credential route binding for groups belonging to sessionID
+// bound to authID in namespace that have not been refreshed after maxGeneration, while
+// preserving the session lineage (prefix tree, sessionID, parentSessionID, compaction state)
+// so retries and failovers keep a stable session identity.
+func (m *MerklePrefixMatcher) UnbindSessionBefore(namespace, sessionID, authID string, maxGeneration uint64) bool {
+	if m == nil || namespace == "" || sessionID == "" || authID == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.prepareLocked()
+	ns := m.groups[namespace]
+	if ns == nil {
+		return false
+	}
+	unbound := false
+	var unbindGen uint64
+	for _, group := range ns.groups {
+		if group == nil || group.sessionID != sessionID || group.authID != authID {
+			continue
+		}
+		if maxGeneration > 0 && group.lastAccessNumber > maxGeneration {
+			continue
+		}
+		if unbindGen == 0 {
+			unbindGen = m.nextAccessNumberLocked()
+		}
+		group.authID = ""
+		group.unboundAccessNumber = unbindGen
+		unbound = true
+	}
+	return unbound
+}
+
 // InvalidateAuth removes every LCP binding owned by authID.
 func (m *MerklePrefixMatcher) InvalidateAuth(authID string) {
 	if m == nil || authID == "" {
@@ -958,12 +1108,30 @@ func (m *MerklePrefixMatcher) LookupSession(sessionID string) (authIDs []string,
 
 	ns := active[0].namespace
 	seen := make(map[string]struct{})
-	var result []string
+	var (
+		result              []string
+		maxBoundAccess      uint64
+		latestUnboundAccess uint64
+	)
 	for _, grp := range active {
-		if _, exists := seen[grp.authID]; !exists && grp.authID != "" {
+		if grp.authID == "" {
+			if grp.unboundAccessNumber > latestUnboundAccess {
+				latestUnboundAccess = grp.unboundAccessNumber
+			}
+			continue
+		}
+		if grp.lastAccessNumber > maxBoundAccess {
+			maxBoundAccess = grp.lastAccessNumber
+		}
+		if _, exists := seen[grp.authID]; !exists {
 			seen[grp.authID] = struct{}{}
 			result = append(result, grp.authID)
 		}
+	}
+	// A route binding cleared after the newest bound group means the session is unbound;
+	// do not fall back to an older, stale credential.
+	if latestUnboundAccess > 0 && maxBoundAccess < latestUnboundAccess {
+		return nil, "", false
 	}
 	sort.Strings(result)
 	return result, ns, len(result) > 0
@@ -1026,6 +1194,7 @@ func (m *MerklePrefixMatcher) touchLocked(namespace string, fingerprints, tailFi
 		if existing.authID != authID {
 			if existing.authID == "" {
 				existing.authID = authID
+				existing.unboundAccessNumber = 0
 			} else {
 				// Sequence was already rebound to a different auth (e.g. after failover).
 				// Delayed success must not overwrite the active binding.
@@ -1417,8 +1586,17 @@ func (m *MerklePrefixMatcher) matchCompactionLocked(ns *lcpNamespace, namespace 
 	}
 
 	parentSessionID := best.sessionID
-	seqKey := sequenceKey(fingerprints)
-	sessionID := newLCPCompactionSessionID(namespace, parentSessionID, seqKey)
+	// Anchor the compaction session ID on a stable prefix (the first turn past the shared
+	// prefix, or the minimum prefix) so it does not drift as the compacted conversation grows.
+	anchorIdx := minPrefixLength - 1
+	if bestLength >= minPrefixLength && bestLength < len(prefixKeys) {
+		anchorIdx = bestLength
+	}
+	anchorKey := sequenceKey(fingerprints)
+	if anchorIdx >= 0 && anchorIdx < len(prefixKeys) {
+		anchorKey = prefixKeys[anchorIdx]
+	}
+	sessionID := newLCPCompactionSessionID(namespace, parentSessionID, anchorKey)
 
 	return MerklePrefixMatch{
 		AuthID:          best.authID,

@@ -16,6 +16,7 @@ func (cfg *Config) NormalizeClaudeConfig() {
 		days := DefaultClaudeSessionDatePinDays
 		cfg.Claude.SessionDatePinDays = &days
 	}
+	normalizeClaudeCloakCacheTTLField(&cfg.Claude.Cloak.CacheTTL)
 }
 
 // SanitizeCodexHeaderDefaults trims surrounding whitespace from the
@@ -364,6 +365,7 @@ func NormalizeCloakConfig(cloak *CloakConfig) *CloakConfig {
 	} else {
 		cloak.SensitiveWords = nil
 	}
+	normalizeClaudeCloakCacheTTLField(&cloak.CacheTTL)
 	return cloak
 }
 

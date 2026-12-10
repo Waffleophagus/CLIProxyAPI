@@ -53,6 +53,21 @@ func ConvertClaudeRequestToCodexWithCompat(modelName string, inputRawJSON []byte
 	return convertClaudeRequestToCodex(modelName, inputRawJSON, stream, true)
 }
 
+// shouldEmitCodexAssistantPhase reports whether inferred assistant message phases
+// ("commentary" / "final_answer") should be written for the resolved target model.
+// Explicit OpenAI/Codex GPT models always receive inferred phases and unmapped
+// deployment aliases default to the Codex GPT family (matching
+// CodexReplaySignatureForTarget), while known non-GPT families (Grok, Meta Muse,
+// etc.) are left without inferred phase fields.
+func shouldEmitCodexAssistantPhase(targetModel string) bool {
+	switch sigcompat.SignatureProviderFromModelName(thinking.ParseSuffix(targetModel).ModelName) {
+	case sigcompat.SignatureProviderGPT, sigcompat.SignatureProviderUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
 func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, preserveEmptyThinkingBlocks bool) ([]byte, error) {
 	rawJSON := inputRawJSON
 	var drops translatorcommon.UserTurnDrops
@@ -63,6 +78,7 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 	mayHaveToolAddition := claudePayloadMayContainToolAddition(rawJSON)
 	toolNameMap := buildReverseMapFromClaudeOriginalToShortFromResult(rootResult, mayHaveToolAddition)
 	signatureTargetModel := translatorcommon.ResolveCodexReplayTargetModel(modelName, rawJSON)
+	emitAssistantPhase := shouldEmitCodexAssistantPhase(signatureTargetModel)
 	template, _ = sjson.SetBytes(template, "model", modelName)
 	maxOutputTokens := rootResult.Get("max_tokens")
 	if !maxOutputTokens.Exists() {
@@ -130,10 +146,25 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 		messageResults := messagesResult.Array()
 		var pendingToolUseIDs []string
 		var pendingSystemReminders [][]byte
+		var pendingFinalAssistant []byte
+		pendingFinalAssistantIdx := -1
+
+		finalizePendingFinalAssistant := func(phase string) {
+			if pendingFinalAssistant == nil {
+				return
+			}
+			pendingFinalAssistant, _ = sjson.SetBytes(pendingFinalAssistant, "phase", phase)
+			inputItems[pendingFinalAssistantIdx] = pendingFinalAssistant
+			pendingFinalAssistant = nil
+			pendingFinalAssistantIdx = -1
+		}
 
 		for i := 0; i < len(messageResults); i++ {
 			messageResult := messageResults[i]
 			messageRole := messageResult.Get("role").String()
+			if messageRole != "assistant" {
+				finalizePendingFinalAssistant("final_answer")
+			}
 			if messageRole == "system" {
 				systemContent := messageResult.Get("content")
 				if reminderText, ok := translatorcommon.ClaudeMessageSystemReminderText(systemContent); ok {
@@ -211,7 +242,14 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 					message := []byte(`{"type":"message","role":""}`)
 					message, _ = sjson.SetBytes(message, "role", messageRole)
 					message, _ = sjson.SetRawBytes(message, "content", translatorcommon.JoinRawArray(contentItems))
-					inputItems = append(inputItems, message)
+					if messageRole == "assistant" && emitAssistantPhase {
+						finalizePendingFinalAssistant("commentary")
+						pendingFinalAssistantIdx = len(inputItems)
+						inputItems = append(inputItems, nil)
+						pendingFinalAssistant = message
+					} else {
+						inputItems = append(inputItems, message)
+					}
 					contentItems = contentItems[:0]
 				}
 			}
@@ -253,6 +291,7 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 				// came from. The internal marker is consumed here and never
 				// forwarded upstream.
 				flushMessage()
+				finalizePendingFinalAssistant("commentary")
 				content := []byte(`{"type":"output_text","text":""}`)
 				content, _ = sjson.SetBytes(content, "text", text)
 				message := []byte(`{"type":"message","role":"assistant","phase":"commentary"}`)
@@ -285,6 +324,7 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 				}
 
 				flushMessage()
+				finalizePendingFinalAssistant("commentary")
 				reasoningItem := []byte(`{"type":"reasoning","summary":[],"content":null}`)
 				reasoningItem, _ = sjson.SetBytes(reasoningItem, "encrypted_content", signature)
 				inputItems = append(inputItems, reasoningItem)
@@ -353,6 +393,9 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 					case "tool_use":
 						flushTurnDiscoveredTools()
 						flushMessage()
+						if messageRole == "assistant" {
+							finalizePendingFinalAssistant("commentary")
+						}
 						if id := messageContentResult.Get("id").String(); id != "" {
 							pendingToolUseIDs = append(pendingToolUseIDs, id)
 						}
@@ -517,6 +560,7 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 				drops.EndTurn(turnSendable)
 			}
 		}
+		finalizePendingFinalAssistant("final_answer")
 
 		if len(pendingSystemReminders) > 0 {
 			inputItems = append(inputItems, pendingSystemReminders...)
@@ -599,7 +643,7 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 	// OpenAI documents reasoning summaries as explicit opt-in output. Leave
 	// reasoning.summary to the source request's canonical summary intent instead
 	// of coupling it to reasoning effort.
-	serviceTier := normalizeCodexServiceTier(rootResult.Get("service_tier"))
+	serviceTier := translatorcommon.NormalizeCodexServiceTier(rootResult.Get("service_tier"))
 	if speed := rootResult.Get("speed"); speed.Type == gjson.String && speed.String() == "fast" {
 		serviceTier = "priority"
 	}
@@ -643,19 +687,6 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 	template = translatorcommon.SetRawArrayItems(template, "input", inputItems)
 
 	return template, drops.Err()
-}
-
-func normalizeCodexServiceTier(result gjson.Result) string {
-	if !result.Exists() || result.Type != gjson.String {
-		return ""
-	}
-
-	switch strings.ToLower(strings.TrimSpace(result.String())) {
-	case "fast", "priority":
-		return "priority"
-	default:
-		return ""
-	}
 }
 
 // shortenCodexCallIDIfNeeded keeps Claude tool IDs within the OpenAI Responses

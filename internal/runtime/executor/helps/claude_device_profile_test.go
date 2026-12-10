@@ -211,3 +211,54 @@ func TestResolveClaudeDeviceProfileRequiredKeepsLocalCache(t *testing.T) {
 		t.Fatalf("cached UserAgent = %q, want %q", second.UserAgent, first.UserAgent)
 	}
 }
+
+func TestResolveClaudeDeviceProfileNewerSubclientDoesNotReadCLIBucket(t *testing.T) {
+	const name = "local"
+	t.Run(name, func(t *testing.T) {
+		ResetClaudeDeviceProfileCache()
+		t.Cleanup(ResetClaudeDeviceProfileCache)
+		auth := &cliproxyauth.Auth{ID: "auth-subclient-newer-" + name}
+
+		cliAgentSDKUA := "claude-cli/2.1.321 (external, cli, agent-sdk/0.3.220)"
+		cliProfile, errCLI := ResolveClaudeDeviceProfileRequired(context.Background(), auth, "api-key", claudeDeviceHeaders(cliAgentSDKUA), nil)
+		if errCLI != nil {
+			t.Fatalf("ResolveClaudeDeviceProfileRequired(cli) error = %v", errCLI)
+		}
+		if cliProfile.UserAgent != cliAgentSDKUA {
+			t.Fatalf("cli UserAgent = %q, want %q", cliProfile.UserAgent, cliAgentSDKUA)
+		}
+
+		for _, headerCase := range []struct {
+			label   string
+			headers http.Header
+		}{
+			{
+				label:   "canonical",
+				headers: claudeDeviceHeaders("claude-cli/2.1.331 (external, sdk-cli)"),
+			},
+			{
+				label: "lowercase",
+				headers: http.Header{
+					"user-agent":                  {"claude-cli/2.1.331 (external, sdk-cli)"},
+					"x-stainless-package-version": {defaultClaudeFingerprintPackageVersion},
+					"x-stainless-runtime-version": {defaultClaudeFingerprintRuntimeVersion},
+					"x-stainless-os":              {"Windows"},
+					"x-stainless-arch":            {"x64"},
+				},
+			},
+		} {
+			t.Run(headerCase.label, func(t *testing.T) {
+				sdkProfile, errSDK := ResolveClaudeDeviceProfileRequired(context.Background(), auth, "api-key", headerCase.headers, nil)
+				if errSDK != nil {
+					t.Fatalf("ResolveClaudeDeviceProfileRequired(sdk-cli %s) error = %v", headerCase.label, errSDK)
+				}
+				if sdkProfile.UserAgent != defaultClaudeFingerprintUserAgent {
+					t.Fatalf("sdk-cli (%s) fallback UserAgent = %q, want clean baseline %q without cli agent-sdk", headerCase.label, sdkProfile.UserAgent, defaultClaudeFingerprintUserAgent)
+				}
+				if sdkProfile.Version() != "2.1.321" {
+					t.Fatalf("sdkProfile.Version() = %q, want 2.1.321", sdkProfile.Version())
+				}
+			})
+		}
+	})
+}

@@ -1,6 +1,7 @@
 package responses
 
 import (
+	"net/url"
 	"strings"
 
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
@@ -694,28 +695,26 @@ func appendStandaloneResponsesToolOutputAsUser(output gjson.Result, setContent f
 }
 
 func setFunctionCallOutputContent(toolMessage []byte, output gjson.Result, separateFiles bool) ([]byte, [][]byte, error) {
-	structuredContent := output
 	if output.Type == gjson.String {
-		if !gjson.Valid(output.String()) {
-			toolMessage, _ = sjson.SetBytes(toolMessage, "content", output.String())
-			return toolMessage, nil, nil
+		// A JSON string is the tool's own data (for example a directory
+		// listing or a file entry). Only a stringified array of valid text and
+		// image parts is converted; everything else reaches the model verbatim.
+		if items, ok := parseStringifiedChatToolImageParts(output.String()); ok {
+			contentItems := make([][]byte, 0, len(items))
+			for _, item := range items {
+				contentItems = append(contentItems, chatToolOutputContentPart(item))
+			}
+			return translatorcommon.SetRawArrayItems(toolMessage, "content", contentItems), nil, nil
 		}
-		structuredContent = gjson.Parse(output.String())
-	}
-
-	items, hasImage, hasFile, invalidTextOrImage, badImageType, unsupportedType := inspectChatToolOutputParts(structuredContent)
-	if output.Type == gjson.String && !isStringifiedChatImageArray(structuredContent, hasImage, hasFile, invalidTextOrImage, badImageType, unsupportedType) {
-		// A JSON string is the tool's own data (for example a file entry
-		// {"type":"file","file_id":...,"path":...}). As before the media
-		// handling, only a stringified array of valid text and image parts is
-		// converted; everything else reaches the model verbatim as text.
 		toolMessage, _ = sjson.SetBytes(toolMessage, "content", output.String())
 		return toolMessage, nil, nil
 	}
+
+	items, hasImage, hasFile, invalidTextOrImage, badImageType, unsupportedType := inspectChatToolOutputParts(output)
 	if unsupportedType != "" {
 		return toolMessage, nil, &translatorcommon.UnsupportedPartError{Type: unsupportedType}
 	}
-	if hasFile || (structuredContent.IsObject() && hasImage) {
+	if hasFile || (output.IsObject() && hasImage) {
 		if badImageType != "" {
 			return toolMessage, nil, &translatorcommon.UnsupportedPartError{Type: badImageType}
 		}
@@ -767,7 +766,7 @@ func setFunctionCallOutputContent(toolMessage []byte, output gjson.Result, separ
 		}
 		return translatorcommon.SetRawArrayItems(toolMessage, "content", toolItems), nil, nil
 	}
-	if structuredContent.IsObject() && badImageType != "" {
+	if output.IsObject() && badImageType != "" {
 		return toolMessage, nil, &translatorcommon.UnsupportedPartError{Type: badImageType}
 	}
 	if hasImage && !invalidTextOrImage {
@@ -783,21 +782,14 @@ func setFunctionCallOutputContent(toolMessage []byte, output gjson.Result, separ
 }
 
 func setCustomToolCallOutputContent(toolMessage []byte, output gjson.Result, separateFiles bool) ([]byte, [][]byte, error) {
-	structuredContent := output
-	if output.Type == gjson.String && gjson.Valid(output.String()) {
-		structuredContent = gjson.Parse(output.String())
+	if output.Type == gjson.String {
+		return setFunctionCallOutputContent(toolMessage, output, separateFiles)
 	}
-	_, hasImage, hasFile, invalidTextOrImage, badImageType, unsupportedType := inspectChatToolOutputParts(structuredContent)
-	if output.Type == gjson.String && !isStringifiedChatImageArray(structuredContent, hasImage, hasFile, invalidTextOrImage, badImageType, unsupportedType) {
-		// See setFunctionCallOutputContent: JSON strings stay text unless they
-		// are a stringified text/image array.
-		toolMessage, _ = sjson.SetBytes(toolMessage, "content", responsesToolOutputText(output))
-		return toolMessage, nil, nil
-	}
+	_, hasImage, hasFile, invalidTextOrImage, badImageType, unsupportedType := inspectChatToolOutputParts(output)
 	if unsupportedType != "" {
 		return toolMessage, nil, &translatorcommon.UnsupportedPartError{Type: unsupportedType}
 	}
-	if hasFile || (structuredContent.IsObject() && (hasImage || badImageType != "")) || (hasImage && !invalidTextOrImage) {
+	if hasFile || (output.IsObject() && (hasImage || badImageType != "")) || (hasImage && !invalidTextOrImage) {
 		return setFunctionCallOutputContent(toolMessage, output, separateFiles)
 	}
 
@@ -805,12 +797,88 @@ func setCustomToolCallOutputContent(toolMessage []byte, output gjson.Result, sep
 	return toolMessage, nil, nil
 }
 
-// isStringifiedChatImageArray reports whether a tool output that arrived as a
-// JSON string is an array of valid text and image parts, the only stringified
-// shape converted to Chat content parts. File and single-object media
-// handling applies to native structured output only.
-func isStringifiedChatImageArray(content gjson.Result, hasImage, hasFile, invalidTextOrImage bool, badImageType, unsupportedType string) bool {
-	return content.IsArray() && hasImage && !hasFile && !invalidTextOrImage && badImageType == "" && unsupportedType == ""
+// parseStringifiedChatToolImageParts unwraps a JSON-encoded string only when it
+// is a non-empty array whose elements are all valid text or image content parts
+// with at least one usable image. Any other JSON string (such as directory
+// listings, file/audio/video records, or mixed arrays) stays plain text.
+func parseStringifiedChatToolImageParts(raw string) ([]gjson.Result, bool) {
+	trimmed := strings.Trim(raw, " \t\r\n")
+	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' || !gjson.Valid(raw) {
+		return nil, false
+	}
+	parsed := gjson.Parse(raw)
+	if !parsed.IsArray() {
+		return nil, false
+	}
+	items := parsed.Array()
+	if len(items) == 0 {
+		return nil, false
+	}
+	hasImage := false
+	for _, item := range items {
+		if !item.IsObject() {
+			return nil, false
+		}
+		itemType := item.Get("type")
+		if itemType.Type != gjson.String {
+			return nil, false
+		}
+		switch itemType.String() {
+		case "text", "input_text", "output_text":
+			if item.Get("text").Type != gjson.String {
+				return nil, false
+			}
+		case "image_url", "input_image":
+			if !isStrictStringifiedChatToolImagePart(item) {
+				return nil, false
+			}
+			hasImage = true
+		default:
+			return nil, false
+		}
+	}
+	return items, hasImage
+}
+
+func isStrictStringifiedChatToolImagePart(item gjson.Result) bool {
+	imageURL, detail, ok := chatToolOutputImageFields(item)
+	if !ok || !isUsableStringifiedChatImageURL(imageURL) {
+		return false
+	}
+	var detailValue gjson.Result
+	switch item.Get("type").String() {
+	case "image_url":
+		detailValue = item.Get("image_url.detail")
+	case "input_image":
+		detailValue = item.Get("detail")
+	default:
+		return false
+	}
+	if detailValue.Exists() && detail == "" {
+		return false
+	}
+	return true
+}
+
+func isUsableStringifiedChatImageURL(rawURL string) bool {
+	if rawURL == "" || strings.ContainsAny(rawURL, " \t\r\n") {
+		return false
+	}
+	lower := strings.ToLower(rawURL)
+	if strings.HasPrefix(lower, "data:") {
+		header, payload, ok := strings.Cut(rawURL[len("data:"):], ",")
+		if !ok || strings.TrimSpace(payload) == "" {
+			return false
+		}
+		mediaType, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(header)), ";")
+		return strings.HasPrefix(mediaType, "image/") && len(mediaType) > len("image/")
+	}
+	parsed, errParse := url.Parse(rawURL)
+	if errParse != nil {
+		return false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	return (scheme == "http" || scheme == "https") && parsed.Hostname() != ""
 }
 
 func chatToolOutputContentPart(item gjson.Result) []byte {

@@ -327,12 +327,14 @@ func authAttributes(auth *Auth) map[string]string {
 }
 
 // SetOAuthModelAliasesAttribute stores sanitized per-auth OAuth model aliases on an auth entry.
+// When the sanitized alias list is empty, any existing model_aliases attribute is deleted.
 func SetOAuthModelAliasesAttribute(auth *Auth, aliases []internalconfig.OAuthModelAlias) {
 	if auth == nil {
 		return
 	}
 	aliases = sanitizeOAuthModelAliases(aliases)
 	if len(aliases) == 0 {
+		delete(auth.Attributes, oauthModelAliasesAttributeKey)
 		return
 	}
 	data, errMarshal := json.Marshal(aliases)
