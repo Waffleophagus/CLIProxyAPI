@@ -334,6 +334,11 @@ func ensureBaselineModel(raw []byte) ([]byte, int, error) {
 			}
 			raw = updated
 		}
+		updated, _, errMod := sanitizeBaselineInputModalities(raw, modelRaw, fmt.Sprintf("models.%d.", i))
+		if errMod != nil {
+			return nil, 0, fmt.Errorf("failed to sanitize %s input_modalities: %w", baselineModelSlug, errMod)
+		}
+		raw = updated
 	}
 
 	count := len(payload.Models)
@@ -366,6 +371,10 @@ func ensureBaselineModel(raw []byte) ([]byte, int, error) {
 				return nil, 0, fmt.Errorf("failed to set %s %s on cloned model: %w", baselineModelSlug, reset.path, errSet)
 			}
 		}
+		cloned, _, errSet = sanitizeBaselineInputModalities(cloned, templateRaw, "")
+		if errSet != nil {
+			return nil, 0, fmt.Errorf("failed to sanitize %s input_modalities on cloned model: %w", baselineModelSlug, errSet)
+		}
 		raw, errSet = sjson.SetRawBytes(raw, "models.-1", cloned)
 		if errSet != nil {
 			return nil, 0, fmt.Errorf("failed to append %s model: %w", baselineModelSlug, errSet)
@@ -374,6 +383,65 @@ func ensureBaselineModel(raw []byte) ([]byte, int, error) {
 	}
 
 	return raw, count, nil
+}
+
+// sanitizeBaselineInputModalities restricts a baseline model entry's
+// input_modalities to Codex-supported modalities ("text" and "image") and
+// removes supports_image_detail_original when "image" is absent.
+func sanitizeBaselineInputModalities(doc []byte, modelRaw json.RawMessage, prefix string) ([]byte, bool, error) {
+	modsResult := gjson.GetBytes(modelRaw, "input_modalities")
+	if !modsResult.IsArray() {
+		return doc, false, nil
+	}
+
+	filtered := make([]string, 0, 2)
+	seen := make(map[string]struct{}, 2)
+	needsModalitiesUpdate := false
+	hasImage := false
+	modsResult.ForEach(func(_, item gjson.Result) bool {
+		if item.Type != gjson.String {
+			needsModalitiesUpdate = true
+			return true
+		}
+		modality := strings.ToLower(strings.TrimSpace(item.Str))
+		if modality != item.Str {
+			needsModalitiesUpdate = true
+		}
+		switch modality {
+		case "text", "image":
+			if _, dup := seen[modality]; dup {
+				needsModalitiesUpdate = true
+				return true
+			}
+			seen[modality] = struct{}{}
+			filtered = append(filtered, modality)
+			if modality == "image" {
+				hasImage = true
+			}
+		default:
+			needsModalitiesUpdate = true
+		}
+		return true
+	})
+
+	modified := false
+	if needsModalitiesUpdate {
+		updated, errSet := sjson.SetBytes(doc, prefix+"input_modalities", filtered)
+		if errSet != nil {
+			return doc, false, errSet
+		}
+		doc = updated
+		modified = true
+	}
+	if !hasImage && gjson.GetBytes(modelRaw, "supports_image_detail_original").Exists() {
+		updated, errDel := sjson.DeleteBytes(doc, prefix+"supports_image_detail_original")
+		if errDel != nil {
+			return doc, false, errDel
+		}
+		doc = updated
+		modified = true
+	}
+	return doc, modified, nil
 }
 
 // selectBaselineTemplateModel chooses the best source model to clone when

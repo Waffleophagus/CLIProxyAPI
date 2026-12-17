@@ -2213,51 +2213,13 @@ func remapOAuthToolNamesWithBatchedEdits(body []byte, mcpAliases claudeMCPAliasO
 		}
 	}
 
-	// Build one request-specific forward map from declarations. Every client
-	// tool, including typed custom declarations and names resembling Claude
-	// built-ins, gets an MCP alias. Historical references use this same map.
+	// Build one request-specific forward map from top-level tools[] first, then
+	// inline tool_addition definitions, so adding inline tools mid-conversation
+	// never shifts an existing top-level tool alias.
 	tools := gjson.GetBytes(body, "tools")
-	forwardMap := make(map[string]string)
-	protectedNames := make(map[string]bool)
+	messages := gjson.GetBytes(body, "messages")
 	reservedNames := helps.AugmentClaudeBuiltinToolRegistry(body, nil)
-	if tools.Exists() && tools.IsArray() {
-		tools.ForEach(func(_, tool gjson.Result) bool {
-			name := tool.Get("name").String()
-			if name != "" {
-				reservedNames[name] = true
-			}
-			if helps.IsClaudeServerToolType(tool.Get("type").String()) {
-				protectedNames[name] = true
-			}
-			return true
-		})
-		passthroughMCPTools := make([]string, 0, 4)
-		tools.ForEach(func(_, tool gjson.Result) bool {
-			if helps.IsClaudeServerToolType(tool.Get("type").String()) {
-				return true
-			}
-			name := tool.Get("name").String()
-			if name == "" {
-				return true
-			}
-			if helps.IsClaudeMCPToolName(name) {
-				passthroughMCPTools = append(passthroughMCPTools, name)
-				return true
-			}
-			if _, exists := forwardMap[name]; exists {
-				return true
-			}
-			alias, allocated := helps.AllocateClaudeMCPToolAlias(mcpAliases.secret, name, reservedNames)
-			if !allocated {
-				log.Warnf("claude oauth mcp alias: no free alias left for tool %q, forwarding the original name", name)
-				return true
-			}
-			forwardMap[name] = alias
-			reservedNames[alias] = true
-			return true
-		})
-		recordPassthroughMCPTools(recordRename, forwardMap, passthroughMCPTools)
-	}
+	forwardMap, protectedNames := collectClaudeOAuthToolForwardMap(tools, messages, mcpAliases, reservedNames, recordRename)
 
 	rewriteName := func(name string) (string, bool) {
 		if name == "" || protectedNames[name] || helps.IsClaudeMCPToolName(name) {
@@ -2360,7 +2322,6 @@ func remapOAuthToolNamesWithBatchedEdits(body []byte, mcpAliases claudeMCPAliasO
 
 	// 3. Rename tool references in messages while every Result.Index still
 	// points into the original request bytes.
-	messages := gjson.GetBytes(body, "messages")
 	validOffsets := true
 	if messages.Exists() && messages.IsArray() {
 		messages.ForEach(func(_, msg gjson.Result) bool {
@@ -2502,51 +2463,10 @@ func remapOAuthToolNamesWithOptionsLegacy(body []byte, mcpAliases claudeMCPAlias
 		}
 	}
 
-	// Build one request-specific forward map from declarations. Every client
-	// tool, including typed custom declarations and names resembling Claude
-	// built-ins, gets an MCP alias. Historical references use this same map.
 	tools := gjson.GetBytes(body, "tools")
-	forwardMap := make(map[string]string)
-	protectedNames := make(map[string]bool)
+	messages := gjson.GetBytes(body, "messages")
 	reservedNames := helps.AugmentClaudeBuiltinToolRegistry(body, nil)
-	if tools.Exists() && tools.IsArray() {
-		tools.ForEach(func(_, tool gjson.Result) bool {
-			name := tool.Get("name").String()
-			if name != "" {
-				reservedNames[name] = true
-			}
-			if helps.IsClaudeServerToolType(tool.Get("type").String()) {
-				protectedNames[name] = true
-			}
-			return true
-		})
-		passthroughMCPTools := make([]string, 0, 4)
-		tools.ForEach(func(_, tool gjson.Result) bool {
-			if helps.IsClaudeServerToolType(tool.Get("type").String()) {
-				return true
-			}
-			name := tool.Get("name").String()
-			if name == "" {
-				return true
-			}
-			if helps.IsClaudeMCPToolName(name) {
-				passthroughMCPTools = append(passthroughMCPTools, name)
-				return true
-			}
-			if _, exists := forwardMap[name]; exists {
-				return true
-			}
-			alias, allocated := helps.AllocateClaudeMCPToolAlias(mcpAliases.secret, name, reservedNames)
-			if !allocated {
-				log.Warnf("claude oauth mcp alias: no free alias left for tool %q, forwarding the original name", name)
-				return true
-			}
-			forwardMap[name] = alias
-			reservedNames[alias] = true
-			return true
-		})
-		recordPassthroughMCPTools(recordRename, forwardMap, passthroughMCPTools)
-	}
+	forwardMap, protectedNames := collectClaudeOAuthToolForwardMap(tools, messages, mcpAliases, reservedNames, recordRename)
 
 	rewriteName := func(name string) (string, bool) {
 		if name == "" || protectedNames[name] || helps.IsClaudeMCPToolName(name) {
@@ -2626,7 +2546,7 @@ func remapOAuthToolNamesWithOptionsLegacy(body []byte, mcpAliases claudeMCPAlias
 	}
 
 	// 3. Rename tool references in messages
-	messages := gjson.GetBytes(body, "messages")
+	messages = gjson.GetBytes(body, "messages")
 	if messages.Exists() && messages.IsArray() {
 		messages.ForEach(func(msgIndex, msg gjson.Result) bool {
 			content := msg.Get("content")
@@ -2702,14 +2622,132 @@ func remapOAuthToolNamesWithOptionsLegacy(body []byte, mcpAliases claudeMCPAlias
 	return body, reverseMap
 }
 
+// collectClaudeOAuthToolForwardMap allocates MCP aliases for top-level tools[]
+// first and then for new client tools declared inline via tool_addition
+// tool_definition blocks. Two-phase allocation guarantees that mid-conversation
+// tool additions never shift existing top-level tool aliases.
+func collectClaudeOAuthToolForwardMap(tools, messages gjson.Result, mcpAliases claudeMCPAliasOptions, reservedNames map[string]bool, recordRename func(original, renamed string)) (map[string]string, map[string]bool) {
+	forwardMap := make(map[string]string)
+	protectedNames := make(map[string]bool)
+	passthroughMCPTools := make([]string, 0, 4)
+
+	// Reserve verbatim inline names (caller-owned MCP tools and server tools)
+	// before allocating any alias so top-level or earlier inline alias
+	// allocation can never collide with an inline tool name.
+	if messages.Exists() && messages.IsArray() {
+		messages.ForEach(func(_, msg gjson.Result) bool {
+			content := msg.Get("content")
+			if !content.Exists() || !content.IsArray() {
+				return true
+			}
+			content.ForEach(func(_, part gjson.Result) bool {
+				if part.Get("type").String() != "tool_addition" || part.Get("tool.type").String() != "tool_definition" {
+					return true
+				}
+				def := part.Get("tool.definition")
+				if !def.IsObject() {
+					return true
+				}
+				name := strings.Clone(def.Get("name").String())
+				if name == "" {
+					return true
+				}
+				if helps.IsClaudeServerToolType(def.Get("type").String()) || helps.IsClaudeMCPToolName(name) {
+					reservedNames[name] = true
+				}
+				return true
+			})
+			return true
+		})
+	}
+
+	if tools.Exists() && tools.IsArray() {
+		tools.ForEach(func(_, tool gjson.Result) bool {
+			name := strings.Clone(tool.Get("name").String())
+			if name != "" {
+				reservedNames[name] = true
+			}
+			if helps.IsClaudeServerToolType(tool.Get("type").String()) {
+				protectedNames[name] = true
+			}
+			return true
+		})
+		tools.ForEach(func(_, tool gjson.Result) bool {
+			if helps.IsClaudeServerToolType(tool.Get("type").String()) {
+				return true
+			}
+			name := strings.Clone(tool.Get("name").String())
+			if name == "" {
+				return true
+			}
+			if helps.IsClaudeMCPToolName(name) {
+				passthroughMCPTools = append(passthroughMCPTools, name)
+				return true
+			}
+			if _, exists := forwardMap[name]; exists {
+				return true
+			}
+			alias, allocated := helps.AllocateClaudeMCPToolAlias(mcpAliases.secret, name, reservedNames)
+			if !allocated {
+				log.Warnf("claude oauth mcp alias: no free alias left for tool %q, forwarding the original name", name)
+				return true
+			}
+			forwardMap[name] = alias
+			reservedNames[alias] = true
+			return true
+		})
+	}
+
+	if messages.Exists() && messages.IsArray() {
+		messages.ForEach(func(_, msg gjson.Result) bool {
+			content := msg.Get("content")
+			if !content.Exists() || !content.IsArray() {
+				return true
+			}
+			content.ForEach(func(_, part gjson.Result) bool {
+				if part.Get("type").String() != "tool_addition" || part.Get("tool.type").String() != "tool_definition" {
+					return true
+				}
+				def := part.Get("tool.definition")
+				if !def.IsObject() || helps.IsClaudeServerToolType(def.Get("type").String()) {
+					return true
+				}
+				name := strings.Clone(def.Get("name").String())
+				if name == "" || protectedNames[name] {
+					return true
+				}
+				if helps.IsClaudeMCPToolName(name) {
+					passthroughMCPTools = append(passthroughMCPTools, name)
+					return true
+				}
+				if _, exists := forwardMap[name]; exists {
+					return true
+				}
+				reservedNames[name] = true
+				alias, allocated := helps.AllocateClaudeMCPToolAlias(mcpAliases.secret, name, reservedNames)
+				if !allocated {
+					log.Warnf("claude oauth mcp alias: no free alias left for inline tool %q, forwarding the original name", name)
+					return true
+				}
+				forwardMap[name] = alias
+				reservedNames[alias] = true
+				return true
+			})
+			return true
+		})
+	}
+
+	recordPassthroughMCPTools(recordRename, forwardMap, passthroughMCPTools)
+	return forwardMap, protectedNames
+}
+
 // claudeToolChangeNamePath returns the path, relative to a mid-conversation
 // tool_addition or tool_removal block, of the tool name that must carry the
-// same MCP alias as tools[]. A tool_reference names a tool declared in tools[];
-// upstream rejects a reference to an undeclared name. A tool_addition can
-// instead carry a tool_definition (inline-tools-2026-09-15) whose definition is
-// a tools[] entry; redefining a declared custom tool replaces it only under the
-// same upstream name. Server tool definitions and MCP connector references keep
-// their names, matching the tools[] rewrite.
+// MCP alias. A tool_reference names a declared tool; upstream rejects a
+// reference to an undeclared name. A tool_addition can instead carry a
+// tool_definition (inline-tools-2026-09-15) that either redefines an existing
+// custom tool or declares a new one inline. Server tool definitions and MCP
+// connector references keep their names, matching the tools[] rewrite.
 func claudeToolChangeNamePath(part gjson.Result) string {
 	switch part.Get("tool.type").String() {
 	case "tool_reference":

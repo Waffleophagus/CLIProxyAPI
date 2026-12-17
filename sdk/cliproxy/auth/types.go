@@ -69,7 +69,7 @@ type Auth struct {
 	FileName string `json:"-"`
 	// Storage holds the token persistence implementation used during login flows.
 	Storage baseauth.TokenStorage `json:"-"`
-	// CodexRefreshPatch carries an immutable pending credential update, never configuration.
+	// CodexRefreshPatch shares a credential update and its commit status across clones, never configuration.
 	CodexRefreshPatch *codex.CredentialRefreshPatch `json:"-"`
 	// Label is an optional human readable label for logging.
 	Label string `json:"label,omitempty"`

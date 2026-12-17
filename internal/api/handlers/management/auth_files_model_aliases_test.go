@@ -1,9 +1,13 @@
 package management
 
 import (
+	"bytes"
 	"context"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -135,6 +139,8 @@ func TestPatchAuthFileFieldsRejectsInvalidModelAliases(t *testing.T) {
 		`"model_aliases":{}`,
 		`"model_aliases":["bad"]`,
 		`"model_aliases":[null]`,
+		`"model_aliases":[{"name":"upstream","alias":"public","force-mapping":"true"}]`,
+		`"model-aliases":[{"name":"valid","alias":"first"},{"name":"bad","alias":"second","fork":1}]`,
 		`"model_aliases.0":"bad"`,
 		`"model-aliases":123`,
 	} {
@@ -155,5 +161,55 @@ func TestPatchAuthFileFieldsRejectsInvalidModelAliases(t *testing.T) {
 				t.Fatalf("model_aliases attribute mutated on error: got %q want %q", after.Attributes["model_aliases"], beforeAttr)
 			}
 		})
+	}
+}
+
+func TestUploadAuthFileRejectsInvalidModelAliasesBeforeReplacement(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+	manager := coreauth.NewManager(nil, nil, nil)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: dir}, manager)
+	const name = "aliases.json"
+	const original = `{"type":"claude","model_aliases":[{"name":"upstream","alias":"public","force-mapping":true}]}`
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		body      string
+		multipart bool
+	}{
+		{`{"type":"claude","model_aliases":{"name":"upstream","alias":"public"}}`, false},
+		{`{"type":"claude","model-aliases":[{"name":"upstream","alias":"public","force-mapping":"true"}]}`, true},
+	} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		if tc.multipart {
+			var body bytes.Buffer
+			writer := multipart.NewWriter(&body)
+			part, errCreate := writer.CreateFormFile("file", name)
+			if errCreate != nil {
+				t.Fatal(errCreate)
+			}
+			if _, errWrite := part.Write([]byte(tc.body)); errWrite != nil {
+				t.Fatal(errWrite)
+			}
+			if errClose := writer.Close(); errClose != nil {
+				t.Fatal(errClose)
+			}
+			c.Request = httptest.NewRequest(http.MethodPost, "/v8/management/credentials", &body)
+			c.Request.Header.Set("Content-Type", writer.FormDataContentType())
+		} else {
+			c.Request = httptest.NewRequest(http.MethodPost, "/v8/management/credentials?name="+name, strings.NewReader(tc.body))
+			c.Request.Header.Set("Content-Type", "application/json")
+		}
+		h.UploadAuthFile(c)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "model_aliases") {
+			t.Errorf("upload status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != original || len(manager.List()) != 0 {
+			t.Fatalf("rejected upload changed file or runtime, read error = %v", err)
+		}
 	}
 }

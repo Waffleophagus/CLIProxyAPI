@@ -502,6 +502,10 @@ func (h *Handler) buildAuthFromFileData(path string, data []byte) (*coreauth.Aut
 		return nil, fmt.Errorf("%w: %w", errInvalidAuthFile, err)
 	}
 	coreauth.NormalizeCredentialMetadata(metadata)
+	// Loading tolerates invalid alias entries, so reject them here before anything is persisted.
+	if _, errAliases := synthesizer.DecodeOAuthModelAliases(metadata["model_aliases"]); errAliases != nil {
+		return nil, fmt.Errorf("%w: %w", errInvalidAuthFile, errAliases)
+	}
 	// Loading tolerates invalid exclusion rules, so reject them here before anything is persisted.
 	if _, errExcluded := synthesizer.ExtractExcludedModelsFromMetadata(metadata); errExcluded != nil {
 		return nil, fmt.Errorf("%w: %w", errInvalidAuthFile, errExcluded)

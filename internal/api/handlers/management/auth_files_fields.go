@@ -303,18 +303,8 @@ func applyAuthFileFieldsPatch(targetAuth *coreauth.Auth, req map[string]json.Raw
 			if fieldPath != "model_aliases" {
 				return &authFileFieldPatchError{message: "model_aliases does not support nested fields"}
 			}
-			if value != nil {
-				items, okItems := value.([]any)
-				validItems := okItems
-				for _, item := range items {
-					if _, okObject := item.(map[string]any); !okObject {
-						validItems = false
-						break
-					}
-				}
-				if !validItems {
-					return &authFileFieldPatchError{message: "model_aliases must be an object array or null"}
-				}
+			if _, errAliases := synthesizer.DecodeOAuthModelAliases(value); errAliases != nil {
+				return &authFileFieldPatchError{message: errAliases.Error()}
 			}
 		}
 		if targetAuth.Metadata == nil {

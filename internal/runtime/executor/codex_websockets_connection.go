@@ -290,8 +290,17 @@ func newProxyAwareWebsocketDialer(ctx context.Context, cfg *config.Config, auth 
 			return dialer
 		}
 		dialer.Proxy = nil
-		dialer.NetDialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
-			return socksDialer.Dial(network, addr)
+		dialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			contextDialer, ok := socksDialer.(proxy.ContextDialer)
+			if !ok {
+				return nil, errors.New("codex websockets executor: SOCKS5 dialer does not support context cancellation")
+			}
+			conn, errDial := contextDialer.DialContext(ctx, network, addr)
+			// SOCKS interrupts a blocked handshake via a socket deadline.
+			if errDial != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return conn, errDial
 		}
 	case "http", "https":
 		dialer.Proxy = http.ProxyURL(setting.URL)

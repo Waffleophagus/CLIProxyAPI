@@ -45,6 +45,7 @@ type UsageReporter struct {
 	endpoint            string
 	source              string
 	reasoning           string
+	reasoningUpdated    bool
 	serviceTier         string
 	generate            bool
 	stream              bool
@@ -349,6 +350,28 @@ func (r *UsageReporter) SetTranslatedReasoningEffort(payload []byte, format stri
 		return
 	}
 	r.reasoning = thinking.ExtractTranslatedReasoningEffort(payload, format)
+}
+
+// SetCodexWebsocketMetadata keeps the source of the final effort for continuations.
+func (r *UsageReporter) SetCodexWebsocketMetadata(payload []byte) {
+	if r == nil {
+		return
+	}
+	r.reasoning, r.reasoningUpdated = thinking.ExtractCodexUsageEffort(payload)
+}
+
+// InheritCodexEffort applies and returns only an explicit update, never a baseline.
+func (r *UsageReporter) InheritCodexEffort(parentUpdate string) string {
+	if r == nil {
+		return parentUpdate
+	}
+	if r.reasoningUpdated {
+		return r.reasoning
+	}
+	if parentUpdate != "" {
+		r.reasoning = parentUpdate
+	}
+	return parentUpdate
 }
 
 func (r *UsageReporter) TrackHTTPClient(client *http.Client) *http.Client {

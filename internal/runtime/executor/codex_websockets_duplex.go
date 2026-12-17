@@ -39,7 +39,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options,
 	sess *codexWebsocketSession, conn *websocket.Conn, readCh chan codexWebsocketRead,
 	input <-chan cliproxyexecutor.WebsocketInput, initial *codexWebsocketPrepared,
-	initialReporter *helps.UsageReporter, headers http.Header, unlock func(),
+	initialReporter *helps.UsageReporter, effortUpdate string, headers http.Header, unlock func(),
 ) *cliproxyexecutor.StreamResult {
 	streamCtx, cancel := context.WithCancel(ctx)
 	out := make(chan cliproxyexecutor.StreamChunk)
@@ -552,7 +552,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					}
 				}
 				waitingParent = ""
-				automaticActive = !firstResponse && len(pending) == 0
+				automatic := !firstResponse && len(pending) == 0
+				automaticActive = automatic
 				if len(pending) > 0 {
 					current, pending = pending[0], pending[1:]
 				}
@@ -580,7 +581,12 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				wakeWriter()
 				if !firstResponse {
 					reporter = helps.NewExecutorUsageReporter(ctx, e, req.Model, auth)
-					reporter.SetTranslatedReasoningEffort(current.clientBody, current.to.String())
+					reporter.SetCodexWebsocketMetadata(current.clientBody)
+					if automatic {
+						effortUpdate = reporter.InheritCodexEffort(sess.parentEffort(parent))
+					} else {
+						effortUpdate = sess.inheritEffort(reporter, current.clientBody)
+					}
 					reporter.StartResponseTTFT()
 				}
 				firstResponse = false
@@ -665,7 +671,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				if len(pending) > 0 && !currentFailure && !ambiguous {
 					eventPrepared, pending = pending[0], pending[1:]
 					eventReporter = helps.NewExecutorUsageReporter(ctx, e, req.Model, auth)
-					eventReporter.SetTranslatedReasoningEffort(eventPrepared.clientBody, eventPrepared.to.String())
+					eventReporter.SetCodexWebsocketMetadata(eventPrepared.clientBody)
+					sess.inheritEffort(eventReporter, eventPrepared.clientBody)
 				} else if !ambiguous {
 					responseActive = false
 					automaticActive = false
@@ -741,6 +748,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				automaticActive = false
 				metadataMu.Unlock()
 				wakeWriter()
+				sess.rememberEffort(payload, effortUpdate)
 				payload = normalizeCodexWebsocketCompletion(payload)
 				if !current.preserveNativeOutput {
 					payload = patchCodexCompletedOutput(payload, outputItems, outputFallback)

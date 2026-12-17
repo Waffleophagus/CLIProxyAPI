@@ -625,6 +625,8 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 	var latestAuthID string
 	var latestAuthErr error
 
+	var blockingReasons unavailableReasonCounts
+
 	for _, providerKey := range providers {
 		providerState := s.providers[providerKey]
 		if providerState == nil {
@@ -638,6 +640,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 		total += localTotal
 		cooldownCount += localCooldownCount
 		unauthorizedCount += localUnauthorizedCount
+		blockingReasons.add(shard.blockingReasonsLocked(model, now, predicate))
 		if !localEarliest.IsZero() && (earliest.IsZero() || localEarliest.Before(earliest)) {
 			earliest = localEarliest
 		}
@@ -687,7 +690,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 			HTTPStatus: http.StatusServiceUnavailable,
 		}, terminalCause)
 	}
-	return newAuthUnavailableErrorWithCause(earliest, now, lastCandidateErr)
+	return newAuthUnavailableErrorWithCauseAndSummary(earliest, now, lastCandidateErr, blockingReasons.summary())
 }
 
 // scheduledAuthPredicate filters request-ineligible auths before scheduler state advances.
@@ -1392,7 +1395,34 @@ func (m *modelScheduler) unavailableErrorLocked(provider, model string, predicat
 			HTTPStatus: http.StatusServiceUnavailable,
 		}, terminalCause)
 	}
-	return newAuthUnavailableErrorWithCause(earliest, now, lastCandidateErr)
+	blockingReasons := m.blockingReasonsLocked(model, now, predicate)
+	return newAuthUnavailableErrorWithCauseAndSummary(earliest, now, lastCandidateErr, blockingReasons.summary())
+}
+
+func (m *modelScheduler) blockingReasonsLocked(model string, now time.Time, predicate func(*scheduledAuth) bool) unavailableReasonCounts {
+	var counts unavailableReasonCounts
+	if m == nil {
+		return counts
+	}
+	for _, entry := range m.entries {
+		if predicate != nil && !predicate(entry) {
+			continue
+		}
+		if entry == nil || entry.auth == nil || isAuthDisabled(entry.auth) {
+			continue
+		}
+		switch entry.state {
+		case scheduledStateCooldown, scheduledStateBlocked:
+		default:
+			continue
+		}
+		checkModel := model
+		if existingModelState(entry.auth, checkModel) == nil && m.modelKey != "" {
+			checkModel = m.modelKey
+		}
+		counts.recordCandidate(entry.auth, checkModel, now)
+	}
+	return counts
 }
 
 func (m *modelScheduler) latestCandidateErrorWithTimeLocked(model string, predicate func(*scheduledAuth) bool) (error, time.Time, string) {

@@ -192,12 +192,27 @@ func readStreamBootstrap(ctx context.Context, ch <-chan cliproxyexecutor.StreamC
 	}
 }
 
-// recordCanceledUpstreamCooldown keeps an upstream-confirmed cooldown (an error carrying
-// RetryAfter) when the request context was canceled while the executor was returning, for
-// example because the downstream connection was closed in response to the same upstream error.
-// Errors without RetryAfter, such as plain client cancellations, are not recorded.
+// recordCanceledUpstreamCooldown keeps an upstream-confirmed cooldown when the request
+// context was canceled while the executor was returning, for example because the
+// downstream connection was closed in response to the same upstream error. See
+// shouldRecordCanceledUpstreamError for which errors qualify.
 func (m *Manager) recordCanceledUpstreamCooldown(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, opts cliproxyexecutor.Options, err error, executionSeq uint64) {
 	m.recordCanceledCooldown(ctx, auth, provider, resultModel, routeModel, opts, err, executionSeq, false)
+}
+
+// shouldRecordCanceledUpstreamError reports whether an upstream error should
+// still be recorded when the request context was canceled while the executor
+// was returning: errors carrying RetryAfter, and credential-scoped 429 quota
+// errors (such as Codex subscription sharing limits) that may omit RetryAfter.
+// Plain client cancellations return false.
+func shouldRecordCanceledUpstreamError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if retryAfterFromError(err) != nil {
+		return true
+	}
+	return statusCodeFromError(err) == http.StatusTooManyRequests && isCredentialScopedError(err)
 }
 
 // recordCanceledCountTokensCooldown is recordCanceledUpstreamCooldown for
@@ -208,10 +223,10 @@ func (m *Manager) recordCanceledCountTokensCooldown(ctx context.Context, auth *A
 }
 
 func (m *Manager) recordCanceledCooldown(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, opts cliproxyexecutor.Options, err error, executionSeq uint64, skipQuotaObservation bool) {
-	retryAfter := retryAfterFromError(err)
-	if m == nil || auth == nil || retryAfter == nil {
+	if m == nil || auth == nil || !shouldRecordCanceledUpstreamError(err) {
 		return
 	}
+	retryAfter := retryAfterFromError(err)
 	action, okAction := matchRequestScopedErrorAction(auth, err, m.runtimeConfigSnapshot())
 	result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: resultErrorFromError(err), Options: opts, RetryAfter: retryAfter, SkipQuotaObservation: skipQuotaObservation, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 	result.CredentialScope = isCredentialScopedError(err)
@@ -243,7 +258,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 		emit := func(chunk cliproxyexecutor.StreamChunk) bool {
 			if chunk.Err != nil && !failed {
 				if ctx != nil && ctx.Err() != nil {
-					if retryAfterFromError(chunk.Err) != nil {
+					if shouldRecordCanceledUpstreamError(chunk.Err) {
 						m.recordCanceledUpstreamCooldown(ctx, auth, provider, resultModel, routeModel, opts, chunk.Err, executionSeq)
 						failed = true
 						return false

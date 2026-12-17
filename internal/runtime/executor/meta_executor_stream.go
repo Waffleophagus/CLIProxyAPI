@@ -302,7 +302,9 @@ func (e *MetaExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 			return
 		}
 		if errScan := scanner.Err(); errScan != nil {
-			if terminalDelivered && errors.Is(errScan, context.Canceled) {
+			// net/http can return the socket's cancellation cause instead of context.Canceled.
+			socketCanceled := cliproxyexecutor.DownstreamWebsocket(ctx) && errors.Is(ctx.Err(), context.Canceled) && errors.Is(errScan, context.Cause(ctx))
+			if terminalDelivered && (errors.Is(errScan, context.Canceled) || socketCanceled) {
 				return
 			}
 			helps.RecordAPIResponseError(ctx, e.cfg, errScan)

@@ -544,7 +544,14 @@ func getAvailableAuthsWithPriorityMode(auths []*Auth, provider, model string, no
 			}
 			return nil, newModelCooldownError(model, providerForError, resetIn)
 		}
-		return nil, newAuthUnavailableError(earliest, now)
+		var blockingReasons unavailableReasonCounts
+		for _, candidate := range auths {
+			blocked, reason, _ := isAuthBlockedForModel(candidate, model, now)
+			if blocked && reason != blockReasonDisabled {
+				blockingReasons.recordCandidate(candidate, model, now)
+			}
+		}
+		return nil, newAuthUnavailableErrorWithCauseAndSummary(earliest, now, nil, blockingReasons.summary())
 	}
 
 	return availableAuthsFromPriorityBuckets(availableByPriority, allPriorities), nil

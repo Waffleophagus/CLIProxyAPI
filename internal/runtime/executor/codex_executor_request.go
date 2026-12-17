@@ -73,6 +73,13 @@ func shouldPreserveFullCodexOpenAIInclude(auth *cliproxyauth.Auth, baseURL strin
 	return !helps.IsChatGPTCodexBackendBaseURL(baseURL)
 }
 
+// shouldNormalizeCodexInputAudioToDataURL reports whether the target Codex
+// upstream is the ChatGPT Codex backend, which expects input_audio content
+// parts to use a sibling audio_url data URL instead of a nested input_audio object.
+func shouldNormalizeCodexInputAudioToDataURL(auth *cliproxyauth.Auth, baseURL string) bool {
+	return !shouldPreserveFullCodexOpenAIInclude(auth, baseURL)
+}
+
 // normalizeCodexOutputBudget raises small positive integer output budgets to the
 // Codex minimum. It judges the translated payload (max_output_tokens) rather than the
 // client payload so every source format and budget field (max_tokens,
@@ -140,12 +147,28 @@ func (e *CodexExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth
 	return httpClient.Do(httpReq)
 }
 
-func (e *CodexExecutor) cacheHelper(ctx context.Context, from sdktranslator.Format, url string, req cliproxyexecutor.Request, rawJSON []byte, headerSets ...http.Header) (*http.Request, []byte, error) {
-	var headers http.Header
-	if len(headerSets) > 0 {
-		headers = headerSets[0]
+// Converted HTTP requests must not turn generate:false into a WebSocket warmup.
+func normalizeCodexHTTPOptions(body []byte, stream bool) []byte {
+	body, _ = sjson.DeleteBytes(body, "generate")
+	body, _ = sjson.DeleteBytes(body, "prompt_cache_retention")
+	body, _ = sjson.DeleteBytes(body, "safety_identifier")
+	if stream {
+		if delivery := gjson.GetBytes(body, "stream_options.reasoning_summary_delivery"); delivery.Exists() {
+			value := delivery.Value()
+			body, _ = sjson.DeleteBytes(body, "stream_options")
+			body, _ = sjson.SetBytes(body, "stream_options.reasoning_summary_delivery", value)
+			return body
+		}
 	}
-	var cache helps.CodexCache
+	body, _ = sjson.DeleteBytes(body, "stream_options")
+	return body
+}
+
+// codexPromptCacheID resolves the prompt cache identity shared by HTTP and
+// WebSocket requests. Chat Completions order: explicit cache key, provider
+// session, then caller API key.
+func codexPromptCacheID(ctx context.Context, from sdktranslator.Format, req cliproxyexecutor.Request, rawJSON []byte, headers http.Header) (string, error) {
+	isChat := sourceFormatEqual(from, sdktranslator.FormatOpenAI)
 	if sourceFormatEqual(from, sdktranslator.FormatClaude) {
 		modelName := strings.TrimSpace(gjson.GetBytes(rawJSON, "model").String())
 		if modelName == "" {
@@ -153,35 +176,42 @@ func (e *CodexExecutor) cacheHelper(ctx context.Context, from sdktranslator.Form
 		}
 		cached, ok, errCache := helps.ClaudeCodePromptCache(ctx, modelName, req.Payload, headers)
 		if errCache != nil {
-			return nil, nil, errCache
+			return "", errCache
 		}
-		if ok {
-			cache = cached
+		if ok && cached.ID != "" {
+			return cached.ID, nil
 		}
-	} else if sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) {
-		promptCacheKey := gjson.GetBytes(req.Payload, "prompt_cache_key")
-		if promptCacheKey.Exists() {
-			cache.ID = promptCacheKey.String()
+	} else if isChat || sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) {
+		key := gjson.GetBytes(req.Payload, "prompt_cache_key").String()
+		if isChat {
+			key = strings.TrimSpace(key)
 		}
-	} else if sourceFormatEqual(from, sdktranslator.FormatOpenAI) {
-		if promptCacheKey := gjson.GetBytes(req.Payload, "prompt_cache_key"); promptCacheKey.Exists() {
-			cache.ID = strings.TrimSpace(promptCacheKey.String())
-		}
-		if cache.ID == "" {
-			cache.ID = helps.ProviderSessionUUID("codex", req.Metadata)
-		}
-		if cache.ID == "" {
-			if apiKey := strings.TrimSpace(helps.APIKeyFromContext(ctx)); apiKey != "" {
-				cache.ID = uuid.NewSHA1(uuid.NameSpaceOID, []byte("cli-proxy-api:codex:prompt-cache:"+apiKey)).String()
-			}
+		if key != "" {
+			return key, nil
 		}
 	}
-	if cache.ID == "" {
-		cache.ID = helps.ProviderSessionUUID("codex", req.Metadata)
+	if sessionID := helps.ProviderSessionUUID("codex", req.Metadata); sessionID != "" {
+		return sessionID, nil
 	}
+	if isChat {
+		if apiKey := strings.TrimSpace(helps.APIKeyFromContext(ctx)); apiKey != "" {
+			return uuid.NewSHA1(uuid.NameSpaceOID, []byte("cli-proxy-api:codex:prompt-cache:"+apiKey)).String(), nil
+		}
+	}
+	return "", nil
+}
 
-	if cache.ID != "" {
-		rawJSON = helps.SetStringIfDifferent(rawJSON, "prompt_cache_key", cache.ID)
+func (e *CodexExecutor) cacheHelper(ctx context.Context, from sdktranslator.Format, url string, req cliproxyexecutor.Request, rawJSON []byte, headerSets ...http.Header) (*http.Request, []byte, error) {
+	var headers http.Header
+	if len(headerSets) > 0 {
+		headers = headerSets[0]
+	}
+	cacheID, errCache := codexPromptCacheID(ctx, from, req, rawJSON, headers)
+	if errCache != nil {
+		return nil, nil, errCache
+	}
+	if cacheID != "" {
+		rawJSON = helps.SetStringIfDifferent(rawJSON, "prompt_cache_key", cacheID)
 	}
 	rawJSON = helps.SanitizeCodexInputItemIDs(rawJSON)
 	rawJSON = helps.FinalizePayload(ctx, rawJSON)
@@ -189,8 +219,8 @@ func (e *CodexExecutor) cacheHelper(ctx context.Context, from sdktranslator.Form
 	if err != nil {
 		return nil, nil, err
 	}
-	if cache.ID != "" {
-		httpReq.Header.Set("Session-Id", cache.ID)
+	if cacheID != "" {
+		httpReq.Header.Set("Session-Id", cacheID)
 	}
 	return httpReq, rawJSON, nil
 }
@@ -558,7 +588,9 @@ func ensureImageGenerationTool(body []byte, baseModel string, auth *cliproxyauth
 	if util.IsCodexResponsesLiteRequest(body, headers) {
 		return body
 	}
-	if strings.HasSuffix(baseModel, "spark") {
+	modelName := strings.TrimSpace(thinking.ParseSuffix(baseModel).ModelName)
+	docModelName := strings.TrimSpace(thinking.ParseSuffix(gjson.GetBytes(body, "model").String()).ModelName)
+	if helps.CodexModelSkipsAutoImageGeneration(modelName) || (docModelName != "" && docModelName != modelName && helps.CodexModelSkipsAutoImageGeneration(docModelName)) {
 		return body
 	}
 	if isCodexFreePlanAuth(auth) {

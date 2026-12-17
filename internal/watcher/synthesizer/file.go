@@ -196,6 +196,42 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 	return []*coreauth.Auth{a}, nil
 }
 
+// ErrInvalidOAuthModelAliases identifies a malformed explicit alias list.
+var ErrInvalidOAuthModelAliases = errors.New("invalid model_aliases")
+
+// DecodeOAuthModelAliases decodes an explicit model_aliases value. Writers must
+// reject errors. Readers of existing credentials can still use the valid entries.
+func DecodeOAuthModelAliases(raw any) ([]config.OAuthModelAlias, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	data, errMarshal := json.Marshal(raw)
+	var items []json.RawMessage
+	if errMarshal != nil || json.Unmarshal(data, &items) != nil {
+		return nil, fmt.Errorf("%w: expected an array of objects or null", ErrInvalidOAuthModelAliases)
+	}
+	aliases := make([]config.OAuthModelAlias, 0, len(items))
+	var firstErr error
+	for index, item := range items {
+		var alias *config.OAuthModelAlias
+		errDecode := json.Unmarshal(item, &alias)
+		if errDecode == nil && alias != nil {
+			aliases = append(aliases, *alias)
+			continue
+		}
+		if firstErr != nil {
+			continue
+		}
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(errDecode, &typeErr) && typeErr.Field != "" {
+			firstErr = fmt.Errorf("%w[%d].%s: expected %s", ErrInvalidOAuthModelAliases, index, typeErr.Field, typeErr.Type)
+		} else {
+			firstErr = fmt.Errorf("%w[%d]: expected a model alias object", ErrInvalidOAuthModelAliases, index)
+		}
+	}
+	return aliases, firstErr
+}
+
 // ExtractOAuthModelAliasesFromMetadata reads per-account model aliases from OAuth JSON metadata.
 // "model_aliases" is canonical; "model-aliases" remains a legacy alias.
 // Entries under "models" that specify both "name" and "alias" are also accepted.
@@ -205,18 +241,8 @@ func ExtractOAuthModelAliasesFromMetadata(metadata map[string]any) []config.OAut
 	}
 	var combined []config.OAuthModelAlias
 	for _, key := range []string{"model_aliases", "model-aliases", "models"} {
-		raw, ok := metadata[key]
-		if !ok || raw == nil {
-			continue
-		}
-		data, errMarshal := json.Marshal(raw)
-		if errMarshal != nil {
-			continue
-		}
-		var aliases []config.OAuthModelAlias
-		if errUnmarshal := json.Unmarshal(data, &aliases); errUnmarshal != nil {
-			continue
-		}
+		// Legacy credentials and mixed "models" lists can contain non-alias entries.
+		aliases, _ := DecodeOAuthModelAliases(metadata[key])
 		combined = append(combined, aliases...)
 	}
 	if len(combined) == 0 {

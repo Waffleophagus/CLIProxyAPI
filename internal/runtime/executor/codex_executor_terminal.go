@@ -202,7 +202,8 @@ func codexTerminalFailureStatus(body []byte) int {
 	case errorType == "permission_error", errorCode == "forbidden", errorCode == "permission_denied":
 		return http.StatusForbidden
 	case errorType == "rate_limit_error", errorCode == "rate_limit_exceeded",
-		errorType == "insufficient_quota", errorCode == "insufficient_quota", errorCode == "credit_balance_exhausted":
+		errorType == "insufficient_quota", errorCode == "insufficient_quota", errorCode == "credit_balance_exhausted",
+		errorCode == "subscription_sharing_usage_limit_exceeded":
 		return http.StatusTooManyRequests
 	case errorType == "invalid_request_error", errorType == "bad_request_error":
 		return http.StatusBadRequest
@@ -249,7 +250,7 @@ func codexTerminalStreamErrShouldHandle(body []byte) bool {
 	if codexTerminalErrorIsContextLength(body) {
 		return true
 	}
-	if isCodexUsageLimitError(body) || isCodexBillingQuotaError(body) || isCodexTransientCapacityError(body) {
+	if isCodexUsageLimitError(body) || isCodexAccountQuotaError(body) || isCodexTransientCapacityError(body) {
 		return true
 	}
 	code, _, ok := codexStatusErrorClassification(http.StatusBadRequest, body)
@@ -306,6 +307,12 @@ func codexTerminalTopLevelErrorBody(eventData []byte) []byte {
 	}
 	if param != "" {
 		body, _ = sjson.SetBytes(body, "error.param", param)
+	}
+	if resetsAt := gjson.GetBytes(eventData, "resets_at"); resetsAt.Exists() && resetsAt.Type != gjson.Null {
+		body, _ = sjson.SetRawBytes(body, "error.resets_at", []byte(resetsAt.Raw))
+	}
+	if resetsIn := gjson.GetBytes(eventData, "resets_in_seconds"); resetsIn.Exists() && resetsIn.Type != gjson.Null {
+		body, _ = sjson.SetRawBytes(body, "error.resets_in_seconds", []byte(resetsIn.Raw))
 	}
 	if strings.TrimSpace(gjson.GetBytes(body, "error.message").String()) == "" {
 		if code != "" {
@@ -377,13 +384,21 @@ func newCodexStatusErrWithCooling(statusCode int, body []byte, modelLevelCooling
 	return newCodexStatusErrWithHeadersAndCooling(statusCode, nil, body, modelLevelCooling)
 }
 
+// codexQuotaErrorScope classifies a Codex error body once so HTTP, SSE, and
+// WebSocket error builders share the exact same credential-scope and capacity
+// decisions.
+func codexQuotaErrorScope(body []byte, modelLevelCooling bool) (isUsageLimit bool, isAccountQuota bool, credentialScoped bool, transientCapacity bool) {
+	isUsageLimit = isCodexUsageLimitError(body)
+	isAccountQuota = isCodexAccountQuotaError(body)
+	credentialScoped = isAccountQuota || (isUsageLimit && !modelLevelCooling)
+	transientCapacity = !isUsageLimit && !isAccountQuota && isCodexTransientCapacityError(body)
+	return isUsageLimit, isAccountQuota, credentialScoped, transientCapacity
+}
+
 func newCodexStatusErrWithHeadersAndCooling(statusCode int, headers http.Header, body []byte, modelLevelCooling bool) statusErr {
 	errCode := statusCode
-	isUsageLimit := isCodexUsageLimitError(body)
-	isBillingQuota := isCodexBillingQuotaError(body)
-	credentialScoped := isBillingQuota || (isUsageLimit && !modelLevelCooling)
-	transientCapacity := !isUsageLimit && !isBillingQuota && isCodexTransientCapacityError(body)
-	if transientCapacity || isUsageLimit || isBillingQuota {
+	isUsageLimit, isAccountQuota, credentialScoped, transientCapacity := codexQuotaErrorScope(body, modelLevelCooling)
+	if transientCapacity || isUsageLimit || isAccountQuota {
 		errCode = http.StatusTooManyRequests
 	}
 	body = classifyCodexStatusError(errCode, body)
@@ -604,12 +619,49 @@ func isCodexBillingQuotaError(errorBody []byte) bool {
 	return false
 }
 
+// isCodexSubscriptionSharingUsageLimitError reports whether the error body
+// represents a ChatGPT account-wide Subscription Sharing usage limit exhaustion
+// (code == "subscription_sharing_usage_limit_exceeded"). Because the limit
+// applies to the ChatGPT account rather than a single model, it always produces
+// a credential-scoped HTTP 429 cooldown even when model-level cooling is enabled.
+func isCodexSubscriptionSharingUsageLimitError(errorBody []byte) bool {
+	if len(errorBody) == 0 {
+		return false
+	}
+	for _, path := range []string{"error.code", "code", "body.error.code", "response.error.code"} {
+		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(errorBody, path).String()), "subscription_sharing_usage_limit_exceeded") {
+			return true
+		}
+	}
+	return false
+}
+
+// isCodexAccountQuotaError reports whether the error body represents an
+// account-wide quota exhaustion (billing quota or ChatGPT Subscription Sharing
+// usage limit) that always applies to the entire credential regardless of
+// model-level cooling.
+func isCodexAccountQuotaError(errorBody []byte) bool {
+	return isCodexBillingQuotaError(errorBody) || isCodexSubscriptionSharingUsageLimitError(errorBody)
+}
+
+func isCodexRetryAfterQuotaObject(quota gjson.Result) bool {
+	if strings.EqualFold(strings.TrimSpace(quota.Get("type").String()), "usage_limit_reached") {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(quota.Get("code").String()), "subscription_sharing_usage_limit_exceeded")
+}
+
 func parseCodexRetryAfter(statusCode int, errorBody []byte, now time.Time) *time.Duration {
 	if statusCode != http.StatusTooManyRequests || len(errorBody) == 0 {
 		return nil
 	}
-	for _, quota := range []gjson.Result{gjson.GetBytes(errorBody, "error"), gjson.ParseBytes(errorBody), gjson.GetBytes(errorBody, "body.error")} {
-		if !strings.EqualFold(strings.TrimSpace(quota.Get("type").String()), "usage_limit_reached") {
+	for _, quota := range []gjson.Result{
+		gjson.GetBytes(errorBody, "error"),
+		gjson.ParseBytes(errorBody),
+		gjson.GetBytes(errorBody, "body.error"),
+		gjson.GetBytes(errorBody, "response.error"),
+	} {
+		if !isCodexRetryAfterQuotaObject(quota) {
 			continue
 		}
 		if resetsAt := quota.Get("resets_at").Int(); resetsAt > 0 {

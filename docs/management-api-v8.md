@@ -586,6 +586,16 @@ to prompt for a price after a model swap. Summaries report
   `caller.management_identity` reports whether this request qualified for
   identity authorization, including the origin and host checks under Access.
 
+## Credential model aliases
+
+`POST /credentials` and `PATCH /credentials/fields` accept `model_aliases` as an
+array of objects or `null`. The canonical field takes precedence over the legacy
+`model-aliases` spelling. For example, `[{"name":"upstream","alias":"public","force-mapping":true}]`
+routes `public` to `upstream`. Use JSON booleans for `fork` and `force-mapping`.
+Invalid types and nested alias patches are rejected before saving the
+credential. Patching the field with `[]` or `null` clears the override.
+Aliases in `models` and global rules can still apply.
+
 ## OAuth
 
 The login URL is shared by all providers. Set the required `provider` query

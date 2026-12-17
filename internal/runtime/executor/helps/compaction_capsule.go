@@ -189,6 +189,19 @@ func ExpandRecognizedResponsesCompactionCapsules(req *cliproxyexecutor.Request, 
 
 // PrepareCompactionSummaryPayload prepares a payload for non-stream summary generation.
 func PrepareCompactionSummaryPayload(payload []byte, modelName string) []byte {
+	return prepareCompactionSummaryPayload(payload, modelName, false)
+}
+
+// PrepareCompactionSummaryPayloadWithTools prepares a payload for non-stream
+// summary generation while keeping top-level tools/additional_tools and
+// input-level additional_tools declarations in their original order, so a
+// translator can still accept tool_use history (including declarations that
+// become inline tool_addition blocks).
+func PrepareCompactionSummaryPayloadWithTools(payload []byte, modelName string) []byte {
+	return prepareCompactionSummaryPayload(payload, modelName, true)
+}
+
+func prepareCompactionSummaryPayload(payload []byte, modelName string, keepToolDeclarations bool) []byte {
 	out := payload
 	summaryPrompt := `{"type":"message","role":"user","content":[{"type":"input_text","text":"Please provide a concise and comprehensive summary of the preceding conversation and task progress so far, including user goals, key findings, actions taken, and current status, so that work can continue smoothly."}]}`
 
@@ -197,7 +210,7 @@ func PrepareCompactionSummaryPayload(payload []byte, modelName string) []byte {
 		var filtered []string
 		for _, item := range input.Array() {
 			itemType := item.Get("type").String()
-			if itemType == "compaction_trigger" || itemType == "additional_tools" {
+			if itemType == "compaction_trigger" || (itemType == "additional_tools" && !keepToolDeclarations) {
 				continue
 			}
 			filtered = append(filtered, item.Raw)
@@ -218,15 +231,17 @@ func PrepareCompactionSummaryPayload(payload []byte, modelName string) []byte {
 	// Remove fields not needed or incompatible with summary generation
 	for _, field := range []string{
 		"stream",
-		"tools",
 		"tool_choice",
 		"previous_response_id",
 		"parallel_tool_calls",
-		"additional_tools",
 		"truncation",
 		"metadata",
 	} {
 		out, _ = sjson.DeleteBytes(out, field)
+	}
+	if !keepToolDeclarations {
+		out, _ = sjson.DeleteBytes(out, "tools")
+		out, _ = sjson.DeleteBytes(out, "additional_tools")
 	}
 
 	out, _ = sjson.SetBytes(out, "stream", false)

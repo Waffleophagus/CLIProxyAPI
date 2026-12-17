@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/tidwall/gjson"
@@ -258,6 +259,18 @@ func isImagesEndpointRequestPath(path string) bool {
 		return true
 	}
 	return false
+}
+
+// CodexModelSkipsAutoImageGeneration reports whether automatic hosted
+// image_generation tool injection must be skipped for model. Meta Muse models
+// (e.g. muse-ember-1.1-free, muse-spark-1.2, meta/muse-*) do not support
+// OpenAI Codex's hosted image_generation tool.
+func CodexModelSkipsAutoImageGeneration(model string) bool {
+	modelName := strings.TrimSpace(thinking.ParseSuffix(model).ModelName)
+	if modelName == "" {
+		return false
+	}
+	return signature.SignatureProviderFromModelName(modelName) == signature.SignatureProviderMeta
 }
 
 // shouldStripImageGeneration reports whether the built-in image_generation tool must be

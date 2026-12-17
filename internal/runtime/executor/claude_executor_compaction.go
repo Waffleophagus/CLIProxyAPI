@@ -122,16 +122,7 @@ func claudeCompactionSummaryFromContext(ctx context.Context) bool {
 // prepareClaudeCompactionSummaryPayload keeps tool definitions that Claude needs
 // in order to accept tool_use history, while still asking for a text summary.
 func prepareClaudeCompactionSummaryPayload(payload []byte, modelName string) []byte {
-	tools := gjson.GetBytes(payload, "tools")
-	additionalTools := gjson.GetBytes(payload, "additional_tools")
-	out := helps.PrepareCompactionSummaryPayload(payload, modelName)
-	if tools.Exists() {
-		out, _ = sjson.SetRawBytes(out, "tools", []byte(tools.Raw))
-	}
-	if additionalTools.Exists() {
-		out, _ = sjson.SetRawBytes(out, "additional_tools", []byte(additionalTools.Raw))
-	}
-	return out
+	return helps.PrepareCompactionSummaryPayloadWithTools(payload, modelName)
 }
 
 // finalizeClaudeCompactionSummaryBody runs after built-in translation and before
@@ -148,7 +139,34 @@ func finalizeClaudeCompactionSummaryBody(body []byte) []byte {
 
 func claudeBodyHasToolDefinitions(body []byte) bool {
 	tools := gjson.GetBytes(body, "tools")
-	return tools.IsArray() && len(tools.Array()) > 0
+	if tools.IsArray() && len(tools.Array()) > 0 {
+		return true
+	}
+	return claudeMessagesHaveInlineToolDefinition(gjson.GetBytes(body, "messages"))
+}
+
+func claudeMessagesHaveInlineToolDefinition(messages gjson.Result) bool {
+	if !messages.IsArray() {
+		return false
+	}
+	found := false
+	messages.ForEach(func(_, msg gjson.Result) bool {
+		content := msg.Get("content")
+		if !content.IsArray() {
+			return true
+		}
+		content.ForEach(func(_, part gjson.Result) bool {
+			if part.Get("type").String() == "tool_addition" &&
+				part.Get("tool.type").String() == "tool_definition" &&
+				part.Get("tool.definition").IsObject() {
+				found = true
+				return false
+			}
+			return true
+		})
+		return !found
+	})
+	return found
 }
 
 func flattenClaudeToolBlocksForCompaction(body []byte) []byte {
