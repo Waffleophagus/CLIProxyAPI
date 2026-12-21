@@ -147,6 +147,35 @@ func TestNormalizeOpenAIToolResultsTextOnlyRelayedImages(t *testing.T) {
 	})
 }
 
+func TestNormalizeOpenAIToolResultsTextOnlyMixedMediaRelay(t *testing.T) {
+	input := []byte(`{"messages":[
+		{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"inspect","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"call_1","content":"[Tool returned media content; the attachments follow in the next user message.]"},
+		{"role":"user","content":[
+			{"type":"text","text":"Media returned by the preceding tool call(s):"},
+			{"type":"file","file":{"file_id":"file-123","filename":"report.pdf"}},
+			{"type":"image_url","image_url":{"url":"data:image/png;base64,AQ=="}}
+		]}
+	]}`)
+
+	got := NormalizeOpenAIToolResultsTextOnly(input)
+	if strings.Contains(string(got), "image_url") {
+		t.Fatalf("text-only normalization left image_url in payload: %s", string(got))
+	}
+	messages := gjson.GetBytes(got, "messages").Array()
+	if len(messages) != 3 {
+		t.Fatalf("expected 3 messages, got %d: %s", len(messages), string(got))
+	}
+	wantTool := toolResultDocumentPlaceholder + "\n\n" + openAIToolResultImageOmittedText
+	if got1 := messages[1].Get("content").String(); got1 != wantTool {
+		t.Fatalf("tool 1 content = %q, want %q", got1, wantTool)
+	}
+	parts := messages[2].Get("content").Array()
+	if len(parts) != 2 || parts[0].Get("text").String() != toolResultDocumentRelayNotice || parts[1].Get("type").String() != "file" {
+		t.Fatalf("remaining user parts = %s, want [documents notice, file]", messages[2].Get("content").Raw)
+	}
+}
+
 func TestNormalizeOpenAIToolResultsTextOnly(t *testing.T) {
 	input := []byte(`{"messages":[
         {"role":"assistant","content":[{"type":"text","text":"before"}]},

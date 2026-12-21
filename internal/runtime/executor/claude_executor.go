@@ -103,6 +103,41 @@ func sanitizeClaudeMessagesForClaudeUpstreamWithDebug(ctx context.Context, body 
 	return helps.NormalizeClaudeToolCallIDs(sanitizeClaudeAdvisorToolModels(sanitizeClaudeWebSearchDomains(sanitized)))
 }
 
+// Anthropic rejects zero-length text blocks. Other Messages gateways own their
+// validation policy, and whitespace-only text is meaningful to callers.
+func stripEmptyAnthropicTextBlocks(body []byte, baseURL string) []byte {
+	if !isAnthropicUpstreamBase(baseURL) {
+		return body
+	}
+	messages := gjson.GetBytes(body, "messages")
+	if !messages.IsArray() || !strings.Contains(messages.Raw, `""`) {
+		return body
+	}
+	// Delete in reverse order so the original message and block indices stay valid.
+	turns := messages.Array()
+	for i := len(turns) - 1; i >= 0; i-- {
+		content := turns[i].Get("content")
+		if !content.IsArray() || !strings.Contains(content.Raw, `""`) {
+			continue
+		}
+		parts := content.Array()
+		var empty []int
+		for j, part := range parts {
+			if part.Get("type").String() == "text" && part.Get("text").Raw == `""` {
+				empty = append(empty, j)
+			}
+		}
+		if len(empty) == len(parts) && len(empty) > 0 && turns[i].Get("role").String() == "assistant" {
+			body, _ = sjson.DeleteBytes(body, fmt.Sprintf("messages.%d", i))
+			continue
+		}
+		for j := len(empty) - 1; j >= 0; j-- {
+			body, _ = sjson.DeleteBytes(body, fmt.Sprintf("messages.%d.content.%d", i, empty[j]))
+		}
+	}
+	return body
+}
+
 // sanitizeClaudeWebSearchDomains removes empty allowed_domains/blocked_domains
 // arrays from built-in web_search tools. Some clients (e.g. litellm) emit an
 // empty array instead of omitting the field, and Anthropic rejects it with

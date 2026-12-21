@@ -85,6 +85,11 @@ func (e *MetaExecutor) prepareResponsesRequest(ctx context.Context, auth *clipro
 	baseURL, _ := metaCreds(auth)
 	body = sanitizeOpenAIResponsesReasoningEncryptedContentForMetaBaseURL(ctx, "meta executor", body, baseURL)
 	body = helps.SanitizeMetaWebSearchTools(body)
+	var errInline error
+	body, errInline = helps.InlineMetaToolRefs(body)
+	if errInline != nil {
+		return nil, errInline
+	}
 	body = helps.NormalizeCodexToolIntegerTypes(body, opts.Headers)
 	body = helps.EnsureMetaMuseToolNamespace(body)
 

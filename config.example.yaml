@@ -172,7 +172,7 @@ upstream:
     #   cache-ttl: "" # Default prompt cache TTL for cloaked requests: "5m" or "1h" (empty: 1h on Claude Code CLI profiles).
     # Claude Code CLI fingerprint defaults. Change only after measuring a new Claude Code release.
     # header-defaults:
-    #   user-agent: "claude-cli/2.1.321 (external, cli)"
+    #   user-agent: "claude-cli/2.1.351 (external, cli)"
     #   package-version: "0.128.0"
     #   runtime-version: "v26.12.1"
     #   os: "MacOS"
@@ -298,7 +298,7 @@ oauth:
   # providers:
   #   codex:
   #     signin-with-chatgpt-identifier: "CLIProxyAPI" # SIWC agent name / User-Agent prefix.
-  #     header-defaults: # Used for OAuth Codex requests when the client omits them.
+  #     header-defaults: # OAuth Codex only; user-agent also overrides the cloaking UA.
   #       user-agent: "codex_cli_rs/0.114.0 (Mac OS 14.2.0; x86_64) vscode/1.111.0"
   #       beta-features: "multi_agent" # WebSocket requests only.
   #     # Relay Codex Live WebRTC media through this process (needs inbound UDP).

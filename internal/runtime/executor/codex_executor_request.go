@@ -169,7 +169,8 @@ func normalizeCodexHTTPOptions(body []byte, stream bool) []byte {
 // session, then caller API key.
 func codexPromptCacheID(ctx context.Context, from sdktranslator.Format, req cliproxyexecutor.Request, rawJSON []byte, headers http.Header) (string, error) {
 	isChat := sourceFormatEqual(from, sdktranslator.FormatOpenAI)
-	if sourceFormatEqual(from, sdktranslator.FormatClaude) {
+	isClaude := sourceFormatEqual(from, sdktranslator.FormatClaude)
+	if isClaude {
 		modelName := strings.TrimSpace(gjson.GetBytes(rawJSON, "model").String())
 		if modelName == "" {
 			modelName = thinking.ParseSuffix(req.Model).ModelName
@@ -181,9 +182,10 @@ func codexPromptCacheID(ctx context.Context, from sdktranslator.Format, req clip
 		if ok && cached.ID != "" {
 			return cached.ID, nil
 		}
-	} else if isChat || sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) {
+	}
+	if isChat || isClaude || sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) {
 		key := gjson.GetBytes(req.Payload, "prompt_cache_key").String()
-		if isChat {
+		if isChat || isClaude {
 			key = strings.TrimSpace(key)
 		}
 		if key != "" {
@@ -192,6 +194,11 @@ func codexPromptCacheID(ctx context.Context, from sdktranslator.Format, req clip
 	}
 	if sessionID := helps.ProviderSessionUUID("codex", req.Metadata); sessionID != "" {
 		return sessionID, nil
+	}
+	if isChat || isClaude {
+		if sessionID := helps.CodexHeaderSessionUUID(ctx, req.Metadata); sessionID != "" {
+			return sessionID, nil
+		}
 	}
 	if isChat {
 		if apiKey := strings.TrimSpace(helps.APIKeyFromContext(ctx)); apiKey != "" {
@@ -460,7 +467,11 @@ func applyCodexCloakingHeaders(headers http.Header, cfg *config.Config, auth *cl
 	if headers == nil || cfg == nil || isCodexCloakingDisabled(cfg, auth) {
 		return
 	}
-	headers.Set("User-Agent", codexUserAgent)
+	userAgent := codexUserAgent
+	if cfgUserAgent, _ := codexHeaderDefaults(cfg, auth); cfgUserAgent != "" {
+		userAgent = cfgUserAgent
+	}
+	headers.Set("User-Agent", userAgent)
 	headers.Set("Originator", codexOriginator)
 }
 

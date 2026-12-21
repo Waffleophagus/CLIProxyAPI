@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -18,7 +19,8 @@ func extractConfigurationUpdateConfig(body []byte) ThinkingConfig {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return ThinkingConfig{}
 	}
-	input := gjson.GetBytes(body, "input")
+	// Read-only scan: avoid copying a request-sized input array (e.g. inline images).
+	input := util.GetGJSONBytesNoCopy(body, "input")
 	if !input.IsArray() {
 		return ThinkingConfig{}
 	}
@@ -29,7 +31,7 @@ func extractConfigurationUpdateConfig(body []byte) ThinkingConfig {
 			value := item.Get("reasoning.effort")
 			if value.Type == gjson.String {
 				if normalized := strings.ToLower(strings.TrimSpace(value.String())); normalized != "" {
-					effort = normalized
+					effort = strings.Clone(normalized)
 				}
 			}
 		}

@@ -540,7 +540,7 @@ func isResponsesWebsocketQuotaOrCooldownError(err error) bool {
 	if body == "" || !gjson.Valid(body) {
 		return false
 	}
-	for _, path := range []string{"error.type", "type", "response.error.type", "body.error.type"} {
+	for _, path := range []string{"error.type", "type", "error_type", "response.error.type", "response.error_type", "body.error.type", "body.error_type"} {
 		switch strings.ToLower(strings.TrimSpace(gjson.Get(body, path).String())) {
 		case "usage_limit_reached", "model_cooldown":
 			return true

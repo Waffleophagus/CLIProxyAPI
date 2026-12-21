@@ -107,6 +107,11 @@ func IsRequestFault(status int, err error) bool {
 	if IsClaudeThreadNotFound(status, err) {
 		return true
 	}
+	// Cloudflare 403 "error code: 1010" rejects the caller's browser/client
+	// signature (such as a blocked User-Agent) rather than credential validity.
+	if IsCloudflareSignatureBlock(status, err) {
+		return true
+	}
 	// Anthropic reports an exhausted API credit balance as 400 with an
 	// invalid_request_error body. Preserve credential cooldown and rotation
 	// without weakening generic 400 request-fault handling.
@@ -126,6 +131,7 @@ func IsRequestFault(status int, err error) bool {
 	}
 	switch status {
 	case http.StatusBadRequest,
+		http.StatusMethodNotAllowed,
 		http.StatusConflict,
 		http.StatusRequestEntityTooLarge,
 		http.StatusUnprocessableEntity:
@@ -133,6 +139,40 @@ func IsRequestFault(status int, err error) bool {
 	default:
 		return false
 	}
+}
+
+// IsCloudflareSignatureBlock reports whether a 403 error is Cloudflare's
+// plain-text "error code: 1010" browser-signature rejection caused by the
+// request's client headers (for example a blocked User-Agent) rather than
+// a credential, quota, or model failure.
+func IsCloudflareSignatureBlock(status int, err error) bool {
+	if status <= 0 && err != nil {
+		status = HTTPStatusFromError(err)
+	}
+	if status != http.StatusForbidden || err == nil {
+		return false
+	}
+	if IsCloudflareSignatureBlockText(err.Error()) {
+		return true
+	}
+	type responseBodyProvider interface {
+		ResponseBody() []byte
+	}
+	var responseBody responseBodyProvider
+	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
+		return IsCloudflareSignatureBlockText(string(responseBody.ResponseBody()))
+	}
+	return false
+}
+
+// IsCloudflareSignatureBlockText reports whether raw error text is Cloudflare's
+// plain-text "error code: 1010" browser-signature block.
+func IsCloudflareSignatureBlockText(text string) bool {
+	trimmed := unwrapKnownErrorWrapper(strings.TrimSpace(text))
+	if trimmed == "" || gjson.Valid(trimmed) {
+		return false
+	}
+	return strings.EqualFold(trimmed, "error code: 1010")
 }
 
 // IsItemNotPersisted matches the upstream 404 raised when a request references a

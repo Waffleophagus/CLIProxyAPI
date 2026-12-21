@@ -162,7 +162,6 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_UnwrapsStringified
 	tests := []struct {
 		name         string
 		output       string
-		imageIndex   int
 		expectedURL  string
 		expectedText string
 		detail       string
@@ -170,17 +169,16 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_UnwrapsStringified
 		{
 			name:         "Codex input image",
 			output:       `[{"type":"input_text","text":"Captured screenshot."},{"detail":"original","image_url":"data:image/png;base64,AA==","type":"input_image"}]`,
-			imageIndex:   1,
 			expectedURL:  "data:image/png;base64,AA==",
 			expectedText: "Captured screenshot.",
 			detail:       "high",
 		},
 		{
-			name:        "OpenAI image URL",
-			output:      `[{"type":"image_url","image_url":{"url":"https://example.com/generated.png","detail":"high"}}]`,
-			imageIndex:  0,
-			expectedURL: "https://example.com/generated.png",
-			detail:      "high",
+			name:         "OpenAI image URL",
+			output:       `[{"type":"image_url","image_url":{"url":"https://example.com/generated.png","detail":"high"}}]`,
+			expectedURL:  "https://example.com/generated.png",
+			expectedText: responsesToolResultImagePlaceholder,
+			detail:       "high",
 		},
 	}
 
@@ -194,15 +192,25 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_UnwrapsStringified
 			}`, tt.output))
 
 			out, _ := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("k3", raw, false)
-			content := gjson.GetBytes(out, "messages.1.content")
-			if !content.IsArray() {
-				t.Fatalf("expected tool content array, got %s; output=%s", content.Raw, out)
+			toolContent := gjson.GetBytes(out, "messages.1.content")
+			if toolContent.Type != gjson.String {
+				t.Fatalf("expected tool content string, got %s; output=%s", toolContent.Raw, out)
 			}
-			parts := content.Array()
-			if len(parts) <= tt.imageIndex {
-				t.Fatalf("expected image part at index %d, got %s", tt.imageIndex, content.Raw)
+			if got := toolContent.String(); got != tt.expectedText {
+				t.Fatalf("tool content = %q, want %q; output=%s", got, tt.expectedText, out)
 			}
-			imagePart := parts[tt.imageIndex]
+			relayMsg := gjson.GetBytes(out, "messages.2")
+			if relayMsg.Get("role").String() != "user" {
+				t.Fatalf("messages.2.role = %q, want user; output=%s", relayMsg.Get("role").String(), out)
+			}
+			parts := relayMsg.Get("content").Array()
+			if len(parts) != 2 {
+				t.Fatalf("expected 2 relayed user parts, got %d; content=%s", len(parts), relayMsg.Get("content").Raw)
+			}
+			if got := parts[0].Get("text").String(); got != responsesToolResultImageRelayNotice {
+				t.Fatalf("relay notice = %q, want %q", got, responsesToolResultImageRelayNotice)
+			}
+			imagePart := parts[1]
 			if got := imagePart.Get("type").String(); got != "image_url" {
 				t.Fatalf("image type = %q, want image_url; part=%s", got, imagePart.Raw)
 			}
@@ -211,14 +219,6 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_UnwrapsStringified
 			}
 			if got := imagePart.Get("image_url.detail").String(); got != tt.detail {
 				t.Fatalf("image detail = %q, want %q; part=%s", got, tt.detail, imagePart.Raw)
-			}
-			if tt.expectedText != "" {
-				if got := parts[0].Get("type").String(); got != "text" {
-					t.Fatalf("text type = %q, want text; part=%s", got, parts[0].Raw)
-				}
-				if got := parts[0].Get("text").String(); got != tt.expectedText {
-					t.Fatalf("text = %q, want %q; part=%s", got, tt.expectedText, parts[0].Raw)
-				}
 			}
 		})
 	}
@@ -233,17 +233,24 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_UnwrapsStringified
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("kimi-k3", raw, false)
-	content := gjson.GetBytes(out, "messages.1.content")
-	if !content.IsArray() {
-		t.Fatalf("expected custom tool content array, got %s; output=%s", content.Raw, out)
+	toolContent := gjson.GetBytes(out, "messages.1.content")
+	if toolContent.Type != gjson.String || toolContent.String() != responsesToolResultImagePlaceholder {
+		t.Fatalf("expected custom tool content placeholder string, got %s; output=%s", toolContent.Raw, out)
 	}
-	if got := content.Get("0.type").String(); got != "image_url" {
+	relayMsg := gjson.GetBytes(out, "messages.2")
+	if relayMsg.Get("role").String() != "user" {
+		t.Fatalf("messages.2.role = %q, want user; output=%s", relayMsg.Get("role").String(), out)
+	}
+	if got := relayMsg.Get("content.0.text").String(); got != responsesToolResultImageRelayNotice {
+		t.Fatalf("relay notice = %q, want %q; output=%s", got, responsesToolResultImageRelayNotice, out)
+	}
+	if got := relayMsg.Get("content.1.type").String(); got != "image_url" {
 		t.Fatalf("image type = %q, want image_url; output=%s", got, out)
 	}
-	if got := content.Get("0.image_url.url").String(); got != "data:image/png;base64,AA==" {
+	if got := relayMsg.Get("content.1.image_url.url").String(); got != "data:image/png;base64,AA==" {
 		t.Fatalf("image URL = %q, want data URL; output=%s", got, out)
 	}
-	if got := content.Get("0.image_url.detail").String(); got != "high" {
+	if got := relayMsg.Get("content.1.image_url.detail").String(); got != "high" {
 		t.Fatalf("image detail = %q, want high; output=%s", got, out)
 	}
 }
@@ -296,17 +303,24 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_ConvertsStructured
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("k3", raw, false)
-	content := gjson.GetBytes(out, "messages.1.content")
-	if !content.IsArray() {
-		t.Fatalf("expected tool content array, got %s; output=%s", content.Raw, out)
+	toolContent := gjson.GetBytes(out, "messages.1.content")
+	if toolContent.Type != gjson.String || toolContent.String() != "Captured screenshot." {
+		t.Fatalf("expected text-only tool content string, got %s; output=%s", toolContent.Raw, out)
 	}
-	if got := content.Get("1.type").String(); got != "image_url" {
+	relayMsg := gjson.GetBytes(out, "messages.2")
+	if relayMsg.Get("role").String() != "user" {
+		t.Fatalf("messages.2.role = %q, want user; output=%s", relayMsg.Get("role").String(), out)
+	}
+	if got := relayMsg.Get("content.0.text").String(); got != responsesToolResultImageRelayNotice {
+		t.Fatalf("relay notice = %q, want %q; output=%s", got, responsesToolResultImageRelayNotice, out)
+	}
+	if got := relayMsg.Get("content.1.type").String(); got != "image_url" {
 		t.Fatalf("image type = %q, want image_url; output=%s", got, out)
 	}
-	if got := content.Get("1.image_url.url").String(); got != "data:image/png;base64,AA==" {
+	if got := relayMsg.Get("content.1.image_url.url").String(); got != "data:image/png;base64,AA==" {
 		t.Fatalf("image URL = %q, want data URL; output=%s", got, out)
 	}
-	if got := content.Get("1.image_url.detail").String(); got != "high" {
+	if got := relayMsg.Get("content.1.image_url.detail").String(); got != "high" {
 		t.Fatalf("image detail = %q, want high; output=%s", got, out)
 	}
 }
@@ -2704,17 +2718,20 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_ToolOutputFilesAnd
 			t.Fatalf("expected follow-up user message, got %s; out=%s", userMsg.Raw, out)
 		}
 		content := userMsg.Get("content")
-		if !content.IsArray() || content.Get("#").Int() != 1 {
-			t.Fatalf("expected 1-part user content array, got %s; out=%s", content.Raw, out)
+		if !content.IsArray() || content.Get("#").Int() != 2 {
+			t.Fatalf("expected 2-part user content array (notice + file), got %s; out=%s", content.Raw, out)
 		}
-		if got := content.Get("0.type").String(); got != "file" {
-			t.Fatalf("part 0 type = %q, want file; out=%s", got, out)
+		if got := content.Get("0.text").String(); got != responsesToolResultDocumentRelayNotice {
+			t.Fatalf("part 0 text = %q, want %q; out=%s", got, responsesToolResultDocumentRelayNotice, out)
 		}
-		if got := content.Get("0.file.file_data").String(); got != "data:application/pdf;base64,JVBERi0xLjQK" {
-			t.Fatalf("part 0 file.file_data = %q; out=%s", got, out)
+		if got := content.Get("1.type").String(); got != "file" {
+			t.Fatalf("part 1 type = %q, want file; out=%s", got, out)
 		}
-		if got := content.Get("0.file.filename").String(); got != "report.pdf" {
-			t.Fatalf("part 0 file.filename = %q, want report.pdf; out=%s", got, out)
+		if got := content.Get("1.file.file_data").String(); got != "data:application/pdf;base64,JVBERi0xLjQK" {
+			t.Fatalf("part 1 file.file_data = %q; out=%s", got, out)
+		}
+		if got := content.Get("1.file.filename").String(); got != "report.pdf" {
+			t.Fatalf("part 1 file.filename = %q, want report.pdf; out=%s", got, out)
 		}
 	})
 
@@ -2742,7 +2759,10 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_ToolOutputFilesAnd
 			t.Fatalf("messages.2.role = %q, want tool; out=%s", got, out)
 		}
 		userMsg := gjson.GetBytes(out, "messages.3")
-		if userMsg.Get("role").String() != "user" || userMsg.Get("content.0.type").String() != "file" || userMsg.Get("content.0.file.file_id").String() != "file-123" {
+		if userMsg.Get("role").String() != "user" ||
+			userMsg.Get("content.0.text").String() != responsesToolResultDocumentRelayNotice ||
+			userMsg.Get("content.1.type").String() != "file" ||
+			userMsg.Get("content.1.file.file_id").String() != "file-123" {
 			t.Fatalf("unexpected relayed user file message: %s; out=%s", userMsg.Raw, out)
 		}
 	})
@@ -2762,19 +2782,25 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_ToolOutputFilesAnd
 			t.Fatalf("unexpected error: %v", err)
 		}
 		pdfTool := gjson.GetBytes(out, "messages.1")
-		if pdfTool.Get("role").String() != "tool" || pdfTool.Get("content").Type != gjson.String {
-			t.Fatalf("expected string content on pdf tool message, got %s; out=%s", pdfTool.Raw, out)
+		if pdfTool.Get("role").String() != "tool" || pdfTool.Get("content").String() != responsesToolResultDocumentPlaceholder {
+			t.Fatalf("expected document placeholder string on pdf tool message, got %s; out=%s", pdfTool.Raw, out)
 		}
 		pdfUser := gjson.GetBytes(out, "messages.2")
-		if pdfUser.Get("role").String() != "user" || pdfUser.Get("content.0.type").String() != "file" || pdfUser.Get("content.0.file.file_id").String() != "file-123" {
+		if pdfUser.Get("role").String() != "user" ||
+			pdfUser.Get("content.0.text").String() != responsesToolResultDocumentRelayNotice ||
+			pdfUser.Get("content.1.type").String() != "file" ||
+			pdfUser.Get("content.1.file.file_id").String() != "file-123" {
 			t.Fatalf("unexpected pdf user content: %s; out=%s", pdfUser.Raw, out)
 		}
 		imgTool := gjson.GetBytes(out, "messages.4")
-		if imgTool.Get("role").String() != "tool" || imgTool.Get("content").Type != gjson.String {
-			t.Fatalf("expected string content on image tool message, got %s; out=%s", imgTool.Raw, out)
+		if imgTool.Get("role").String() != "tool" || imgTool.Get("content").String() != responsesToolResultImagePlaceholder {
+			t.Fatalf("expected image placeholder string on image tool message, got %s; out=%s", imgTool.Raw, out)
 		}
 		imgUser := gjson.GetBytes(out, "messages.5")
-		if imgUser.Get("role").String() != "user" || imgUser.Get("content.0.type").String() != "image_url" || imgUser.Get("content.0.image_url.url").String() != "data:image/png;base64,AA==" {
+		if imgUser.Get("role").String() != "user" ||
+			imgUser.Get("content.0.text").String() != responsesToolResultImageRelayNotice ||
+			imgUser.Get("content.1.type").String() != "image_url" ||
+			imgUser.Get("content.1.image_url.url").String() != "data:image/png;base64,AA==" {
 			t.Fatalf("unexpected image user content: %s; out=%s", imgUser.Raw, out)
 		}
 	})
@@ -2800,8 +2826,52 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_ToolOutputFilesAnd
 			t.Fatalf("expected text-only tool message, got %s; out=%s", toolMsg.Raw, out)
 		}
 		userMsg := gjson.GetBytes(out, "messages.2")
-		if userMsg.Get("role").String() != "user" || userMsg.Get("content.#").Int() != 2 || userMsg.Get("content.0.type").String() != "file" || userMsg.Get("content.1.type").String() != "image_url" {
-			t.Fatalf("expected relayed user message with file and image_url, got %s; out=%s", userMsg.Raw, out)
+		if userMsg.Get("role").String() != "user" ||
+			userMsg.Get("content.#").Int() != 3 ||
+			userMsg.Get("content.0.text").String() != responsesToolResultMediaRelayNotice ||
+			userMsg.Get("content.1.type").String() != "file" ||
+			userMsg.Get("content.2.type").String() != "image_url" {
+			t.Fatalf("expected relayed user message with notice, file, and image_url, got %s; out=%s", userMsg.Raw, out)
+		}
+	})
+
+	t.Run("historical multi-turn tool outputs never emit image_url in tool role", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "gpt-5",
+			"input": [
+				{"type": "function_call", "call_id": "call_1", "name": "view_image", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_1", "output": [
+					{"type": "input_text", "text": "   "},
+					{"type": "input_image", "image_url": "data:image/png;base64,AQ=="}
+				]},
+				{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checked first image."}]},
+				{"type": "function_call", "call_id": "call_2", "name": "view_image", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_2", "output": [{"type": "input_image", "image_url": "data:image/png;base64,Ag=="}]}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		messages := gjson.GetBytes(out, "messages").Array()
+		if len(messages) != 6 {
+			t.Fatalf("messages count = %d, want 6; out=%s", len(messages), out)
+		}
+		for i, msg := range messages {
+			if msg.Get("role").String() == "tool" {
+				if msg.Get("content").Type != gjson.String || strings.Contains(msg.Raw, "image_url") {
+					t.Fatalf("messages.%d (role=tool) must be text-only: %s", i, msg.Raw)
+				}
+			}
+		}
+		if messages[1].Get("content").String() != responsesToolResultImagePlaceholder {
+			t.Fatalf("whitespace-only text beside image should use placeholder, got %q", messages[1].Get("content").String())
+		}
+		if messages[2].Get("role").String() != "user" || messages[2].Get("content.1.image_url.url").String() != "data:image/png;base64,AQ==" {
+			t.Fatalf("messages.2 = %s, want relayed first image before assistant turn", messages[2].Raw)
+		}
+		if messages[5].Get("role").String() != "user" || messages[5].Get("content.1.image_url.url").String() != "data:image/png;base64,Ag==" {
+			t.Fatalf("messages.5 = %s, want relayed second image", messages[5].Raw)
 		}
 	})
 

@@ -194,8 +194,8 @@ func TestApplyClaudeCredentialMetadataUsesCredentialDeviceAndPreservesExtras(t *
 	if got := gjson.Get(userID, "parent_session_id").String(); got != "parent-1" {
 		t.Fatalf("parent_session_id = %q, want preserved", got)
 	}
-	if !gjson.Get(userID, "extra").Bool() {
-		t.Fatal("extra metadata was not preserved")
+	if gjson.Get(userID, "extra").Exists() {
+		t.Fatal("unmeasured extra metadata was preserved")
 	}
 	wantPrefix := `{"device_id":"` + selectedDevice + `","account_uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","session_id":"` + sessionID + `"`
 	if !strings.HasPrefix(userID, wantPrefix) {

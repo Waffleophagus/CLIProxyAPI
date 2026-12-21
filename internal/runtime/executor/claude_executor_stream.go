@@ -270,7 +270,8 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			return nil, errProfile
 		}
 		stabilizedProfile = &resolvedProfile
-		bodyForUpstream, err = rewriteClaudeBillingHeaderVersionBody(bodyForUpstream, stabilizedProfile.Version(), cchSigning)
+		stabilizedProfile.UserAgent = helps.ClaudeUserAgentWithEntrypoint(stabilizedProfile.UserAgent, claudeCodeDetection.Entrypoint)
+		bodyForUpstream, err = rewriteClaudeBillingHeaderIdentityBody(bodyForUpstream, *stabilizedProfile, cchSigning)
 		if err != nil {
 			return nil, err
 		}
@@ -287,6 +288,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	}
 	bodyForUpstream = applyClaudePreservedThinkingBinding(bodyForUpstream)
 	// Keep built-in cleanup before the final user payload rules.
+	bodyForUpstream = stripEmptyAnthropicTextBlocks(bodyForUpstream, baseURL)
 	bodyForUpstream = stripPromptCacheOptions(bodyForUpstream)
 	// User rules match the fully prepared business body and are applied only once.
 	var touchedPayloadPaths map[string]bool

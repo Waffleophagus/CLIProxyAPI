@@ -14,6 +14,12 @@ const (
 	openAIToolResultImageOmittedText = "[image omitted: unsupported by upstream]"
 	claudeToolResultImageRelayNotice = "Images returned by the preceding tool call(s):"
 	claudeToolResultImagePlaceholder = "[Tool returned image content; the images follow in the next user message.]"
+	// Mixed image and document relays use the media notice; once the images are
+	// stripped, the surviving documents are relabeled with the document notice.
+	toolResultMediaRelayNotice    = "Media returned by the preceding tool call(s):"
+	toolResultDocumentRelayNotice = "Documents returned by the preceding tool call(s):"
+	toolResultMediaPlaceholder    = "[Tool returned media content; the attachments follow in the next user message.]"
+	toolResultDocumentPlaceholder = "[Tool returned document content; the documents follow in the next user message.]"
 )
 
 // ShouldNormalizeOpenAIToolResultsForModel reports whether the selected model
@@ -72,13 +78,17 @@ func NormalizeOpenAIToolResultsTextOnly(payload []byte) []byte {
 			if content.IsArray() {
 				var remainingParts []string
 				hasRelayNotice := false
+				mediaNotice := false
 				hasImages := false
 
 				content.ForEach(func(_, part gjson.Result) bool {
 					if part.IsObject() {
-						if part.Get("type").String() == "text" && part.Get("text").String() == claudeToolResultImageRelayNotice {
-							hasRelayNotice = true
-							return true
+						if part.Get("type").String() == "text" && !hasRelayNotice {
+							if text := part.Get("text").String(); text == claudeToolResultImageRelayNotice || text == toolResultMediaRelayNotice {
+								hasRelayNotice = true
+								mediaNotice = text == toolResultMediaRelayNotice
+								return true
+							}
 						}
 						if isOpenAIImageToolResultPart(part) {
 							hasImages = true
@@ -97,6 +107,9 @@ func NormalizeOpenAIToolResultsTextOnly(payload []byte) []byte {
 								break
 							}
 							prevContent := gjson.GetBytes(newMessages[j], "content").String()
+							if prevContent == toolResultMediaPlaceholder {
+								prevContent = toolResultDocumentPlaceholder
+							}
 							if !strings.Contains(prevContent, openAIToolResultImageOmittedText) {
 								newContent := prevContent + "\n\n" + openAIToolResultImageOmittedText
 								if prevContent == "" {
@@ -116,6 +129,10 @@ func NormalizeOpenAIToolResultsTextOnly(payload []byte) []byte {
 						continue
 					}
 
+					if mediaNotice {
+						notice, _ := sjson.SetBytes([]byte(`{"type":"text","text":""}`), "text", toolResultDocumentRelayNotice)
+						remainingParts = append([]string{string(notice)}, remainingParts...)
+					}
 					rawArray := "[" + strings.Join(remainingParts, ",") + "]"
 					if updated, errSetRaw := sjson.SetRawBytes(msgBytes, "content", []byte(rawArray)); errSetRaw == nil {
 						msgBytes = updated

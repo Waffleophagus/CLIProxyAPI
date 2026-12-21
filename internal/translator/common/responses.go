@@ -191,6 +191,20 @@ func SanitizeOrphanResponsesToolOutputs(body []byte) ([]byte, bool) {
 	if !inputResult.IsArray() {
 		return body, false
 	}
+	hasToolOutput := false
+	inputResult.ForEach(func(_, item gjson.Result) bool {
+		if item.IsObject() {
+			itemType := strings.TrimSpace(item.Get("type").String())
+			if itemType == "function_call_output" || itemType == "custom_tool_call_output" {
+				hasToolOutput = true
+				return false
+			}
+		}
+		return true
+	})
+	if !hasToolOutput {
+		return body, false
+	}
 	inputItems := inputResult.Array()
 	if len(inputItems) == 0 {
 		return body, false

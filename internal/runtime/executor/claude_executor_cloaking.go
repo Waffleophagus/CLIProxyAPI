@@ -249,6 +249,63 @@ func isLowerHexString(value string, length int) bool {
 	return true
 }
 
+// rewriteClaudeBillingHeaderIdentityBody aligns billing identity with the stabilized
+// device profile while preserving already signed headers on unsigned paths.
+func rewriteClaudeBillingHeaderIdentityBody(body []byte, profile helps.ClaudeDeviceProfile, allowSignedRewrite bool) ([]byte, error) {
+	if !allowSignedRewrite {
+		system := gjson.GetBytes(body, "system")
+		if system.IsArray() {
+			first := system.Get("0.text")
+			if claudeBillingRawHasCCHDigits(first.Raw) || claudeBillingRawHasCCHDigits(first.String()) {
+				return body, nil
+			}
+		} else if system.Type == gjson.String && (claudeBillingRawHasCCHDigits(system.Raw) || claudeBillingRawHasCCHDigits(system.String())) {
+			return body, nil
+		}
+	}
+	entrypoint := profile.Entrypoint()
+	body, errRewrite := rewriteClaudeBillingHeaderVersionBody(body, profile.Version(), allowSignedRewrite)
+	if errRewrite != nil {
+		return body, errRewrite
+	}
+	if entrypoint == "" {
+		return body, nil
+	}
+	billing := gjson.GetBytes(body, "system.0.text").String()
+	if billing == "" {
+		billing = gjson.GetBytes(body, "system").String()
+	}
+	if !strings.HasPrefix(billing, "x-anthropic-billing-header:") {
+		return body, nil
+	}
+	const marker = "cc_entrypoint="
+	start := strings.Index(billing, marker)
+	if start < 0 {
+		return body, nil
+	}
+	start += len(marker)
+	end := start
+	for end < len(billing) && billing[end] != ';' && billing[end] != ' ' && billing[end] != '\t' {
+		end++
+	}
+	if strings.TrimSpace(billing[start:end]) == entrypoint {
+		return body, nil
+	}
+	systemPath := "system.0.text"
+	if gjson.GetBytes(body, systemPath).Type != gjson.String {
+		systemPath = "system"
+	}
+	updatedBilling := billing[:start] + entrypoint + billing[end:]
+	if existingOrigin := extractClaudeBillingTagValue(updatedBilling, "cc_turn_origin"); existingOrigin != "" && claudeTurnOriginForEntrypoint(entrypoint) != existingOrigin {
+		updatedBilling = rewriteClaudeBillingTag(updatedBilling, "cc_turn_origin", claudeTurnOriginForEntrypoint(entrypoint))
+	}
+	updated, errSet := sjson.SetBytes(body, systemPath, updatedBilling)
+	if errSet != nil {
+		return body, fmt.Errorf("rewrite Claude billing header entrypoint: %w", errSet)
+	}
+	return updated, nil
+}
+
 // rewriteClaudeBillingHeaderVersionBody aligns an existing x-anthropic-billing-header
 // block's cc_version and fingerprint with targetVersion when stabilize-device-profile
 // pins a confirmed native client to a different software version.
@@ -534,6 +591,20 @@ func claudeCCHFallbackBillingHeader(ctx context.Context, cfg *config.Config, aut
 	)
 }
 
+func rewriteClaudeBillingTag(billingText, key, value string) string {
+	needle := key + "="
+	start := strings.Index(billingText, needle)
+	if start < 0 {
+		return billingText
+	}
+	start += len(needle)
+	end := strings.IndexByte(billingText[start:], ';')
+	if end < 0 {
+		end = len(billingText) - start
+	}
+	return billingText[:start] + value + billingText[start+end:]
+}
+
 func extractClaudeBillingTagValue(billingText, key string) string {
 	if !strings.HasPrefix(billingText, "x-anthropic-billing-header:") || key == "" {
 		return ""
@@ -627,7 +698,7 @@ func completeClaudePassthroughBillingTurnFields(
 	if !isSubagent {
 		billingEntrypoint := extractClaudeBillingTagValue(updated, "cc_entrypoint")
 		if billingEntrypoint == "" {
-			billingEntrypoint = defaultEntrypoint
+			billingEntrypoint = strings.TrimSpace(defaultEntrypoint)
 		}
 		appendTag("cc_turn_origin", claudeTurnOriginForEntrypoint(billingEntrypoint))
 		if extractClaudeBillingTagValue(updated, "cc_prompt_id") != "" {
@@ -677,7 +748,7 @@ Report what actually happened, not what you intended. When you say something is 
 
 func checkSystemInstructionsWithMode(payload []byte, strictMode bool, keepCallerSystemTopLevel ...bool) []byte {
 	keepAtTopLevel := len(keepCallerSystemTopLevel) > 0 && keepCallerSystemTopLevel[0]
-	return checkSystemInstructionsWithSigningMode(payload, strictMode, false, "2.1.321", "cli", "", keepAtTopLevel)
+	return checkSystemInstructionsWithSigningMode(payload, strictMode, false, "2.1.351", "cli", "", keepAtTopLevel)
 }
 
 // checkSystemInstructionsWithSigningMode keeps the top-level system in Claude

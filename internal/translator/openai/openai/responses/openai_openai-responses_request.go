@@ -234,7 +234,12 @@ func convertOpenAIResponsesRequestToOpenAIChatCompletions(modelName string, inpu
 			if len(pendingToolFileParts) == 0 {
 				return
 			}
-			user := translatorcommon.SetRawArrayItems([]byte(`{"role":"user","content":[]}`), "content", pendingToolFileParts)
+			notice := []byte(`{"type":"text","text":""}`)
+			notice, _ = sjson.SetBytes(notice, "text", responsesToolResultRelayNotice(pendingToolFileParts))
+			parts := make([][]byte, 0, len(pendingToolFileParts)+1)
+			parts = append(parts, notice)
+			parts = append(parts, pendingToolFileParts...)
+			user := translatorcommon.SetRawArrayItems([]byte(`{"role":"user","content":[]}`), "content", parts)
 			appendRegularMessage(user)
 			pendingToolFileParts = nil
 		}
@@ -700,6 +705,9 @@ func setFunctionCallOutputContent(toolMessage []byte, output gjson.Result, separ
 		// listing or a file entry). Only a stringified array of valid text and
 		// image parts is converted; everything else reaches the model verbatim.
 		if items, ok := parseStringifiedChatToolImageParts(output.String()); ok {
+			if separateFiles {
+				return relayChatToolOutputImages(toolMessage, items)
+			}
 			contentItems := make([][]byte, 0, len(items))
 			for _, item := range items {
 				contentItems = append(contentItems, chatToolOutputContentPart(item))
@@ -757,8 +765,8 @@ func setFunctionCallOutputContent(toolMessage []byte, output gjson.Result, separ
 			}
 		}
 		if separateFiles {
-			if len(textParts) == 0 {
-				toolMessage, _ = sjson.SetBytes(toolMessage, "content", "Attached media from tool output follows in the user message.")
+			if strings.TrimSpace(strings.Join(textParts, "")) == "" {
+				toolMessage, _ = sjson.SetBytes(toolMessage, "content", responsesToolResultRelayPlaceholder(userMediaItems))
 			} else {
 				toolMessage, _ = sjson.SetBytes(toolMessage, "content", strings.Join(textParts, "\n"))
 			}
@@ -770,6 +778,9 @@ func setFunctionCallOutputContent(toolMessage []byte, output gjson.Result, separ
 		return toolMessage, nil, &translatorcommon.UnsupportedPartError{Type: badImageType}
 	}
 	if hasImage && !invalidTextOrImage {
+		if separateFiles {
+			return relayChatToolOutputImages(toolMessage, items)
+		}
 		contentItems := make([][]byte, 0, len(items))
 		for _, item := range items {
 			contentItems = append(contentItems, chatToolOutputContentPart(item))
@@ -779,6 +790,76 @@ func setFunctionCallOutputContent(toolMessage []byte, output gjson.Result, separ
 
 	toolMessage, _ = sjson.SetBytes(toolMessage, "content", output.String())
 	return toolMessage, nil, nil
+}
+
+// Chat Completions tool messages carry text only, so tool-output media is
+// relayed to a follow-up user message that starts with one of these notices.
+// The text-only compatibility normalizer recognizes the same strings.
+const (
+	responsesToolResultImagePlaceholder    = "[Tool returned image content; the images follow in the next user message.]"
+	responsesToolResultImageRelayNotice    = "Images returned by the preceding tool call(s):"
+	responsesToolResultDocumentPlaceholder = "[Tool returned document content; the documents follow in the next user message.]"
+	responsesToolResultDocumentRelayNotice = "Documents returned by the preceding tool call(s):"
+	responsesToolResultMediaPlaceholder    = "[Tool returned media content; the attachments follow in the next user message.]"
+	responsesToolResultMediaRelayNotice    = "Media returned by the preceding tool call(s):"
+)
+
+func classifyResponsesRelayedToolMedia(items [][]byte) (hasImage, hasFile bool) {
+	for _, item := range items {
+		switch gjson.GetBytes(item, "type").String() {
+		case "file":
+			hasFile = true
+		case "image_url":
+			hasImage = true
+		}
+	}
+	return hasImage, hasFile
+}
+
+func responsesToolResultRelayPlaceholder(items [][]byte) string {
+	hasImage, hasFile := classifyResponsesRelayedToolMedia(items)
+	switch {
+	case hasFile && !hasImage:
+		return responsesToolResultDocumentPlaceholder
+	case hasFile && hasImage:
+		return responsesToolResultMediaPlaceholder
+	default:
+		return responsesToolResultImagePlaceholder
+	}
+}
+
+func responsesToolResultRelayNotice(items [][]byte) string {
+	hasImage, hasFile := classifyResponsesRelayedToolMedia(items)
+	switch {
+	case hasFile && !hasImage:
+		return responsesToolResultDocumentRelayNotice
+	case hasFile && hasImage:
+		return responsesToolResultMediaRelayNotice
+	default:
+		return responsesToolResultImageRelayNotice
+	}
+}
+
+// relayChatToolOutputImages keeps the tool message string-only: text parts stay
+// on the tool message and image parts are returned for the follow-up user message.
+func relayChatToolOutputImages(toolMessage []byte, items []gjson.Result) ([]byte, [][]byte, error) {
+	var textParts []string
+	var mediaItems [][]byte
+	for _, item := range items {
+		switch item.Get("type").String() {
+		case "image_url", "input_image":
+			mediaItems = append(mediaItems, chatToolOutputContentPart(item))
+		default:
+			part := chatToolOutputContentPart(item)
+			textParts = append(textParts, gjson.GetBytes(part, "text").String())
+		}
+	}
+	text := strings.Join(textParts, "\n")
+	if strings.TrimSpace(text) == "" {
+		text = responsesToolResultRelayPlaceholder(mediaItems)
+	}
+	toolMessage, _ = sjson.SetBytes(toolMessage, "content", text)
+	return toolMessage, mediaItems, nil
 }
 
 func setCustomToolCallOutputContent(toolMessage []byte, output gjson.Result, separateFiles bool) ([]byte, [][]byte, error) {

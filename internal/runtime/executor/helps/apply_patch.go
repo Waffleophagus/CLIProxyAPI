@@ -2,6 +2,8 @@ package helps
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -10,6 +12,35 @@ import (
 
 // ApplyPatchUpstreamErrorMessage deliberately excludes upstream JSON and patch text.
 const ApplyPatchUpstreamErrorMessage = "Invalid apply_patch tool arguments received from upstream."
+
+// OpenAICompatApplyPatch handles only the winning custom apply_patch declaration.
+// Never retain argument text or include arbitrary decoder errors in diagnostics.
+type OpenAICompatApplyPatch struct {
+	Diagnostic string
+}
+
+func (p *OpenAICompatApplyPatch) CanBeBarePrefix(raw string) bool {
+	// Only inspect the marker here. Recovery validates UTF-8 on the complete patch.
+	return canBeBareApplyPatchPrefix(raw)
+}
+
+func (p *OpenAICompatApplyPatch) RecoverBare(raw string) (string, bool) {
+	return recoverBareApplyPatch(raw)
+}
+
+func (p *OpenAICompatApplyPatch) Reject(err error, arguments string) {
+	reason := applyPatchReasonCode(err.Error())
+	if reason == "other" && strings.HasPrefix(err.Error(), "decode apply_patch ") {
+		reason = "invalid JSON arguments"
+	}
+	p.Diagnostic = fmt.Sprintf("%s reason=%q", ApplyPatchUpstreamErrorMessage, reason)
+	// An early EOF may leave no arguments attributable to a specific tool.
+	if arguments == "" && reason == "upstream apply_patch stream ended before protocol completion" {
+		return
+	}
+	shape := applyPatchShape(strings.TrimLeft(arguments, " \t\r\n"), len(arguments))
+	p.Diagnostic += fmt.Sprintf(" bytes=%d shape=%s", len(arguments), shape)
+}
 
 // ApplyPatchTranslationError consumes only the optional translator error state.
 func ApplyPatchTranslationError(param any) error {

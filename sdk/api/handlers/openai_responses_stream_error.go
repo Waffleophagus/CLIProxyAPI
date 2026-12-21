@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -105,6 +106,9 @@ func populateOpenAIResponsesStreamErrorChunk(doc []byte, errorPath string, statu
 	}
 
 	code := openAIResponsesStreamErrorCode(status)
+	if status == http.StatusForbidden && clienterror.IsCloudflareSignatureBlockText(errText) {
+		code = "unauthorized_client"
+	}
 	if strings.TrimSpace(code) == "" {
 		code = "unknown_error"
 	}
